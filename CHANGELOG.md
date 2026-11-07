@@ -5,7 +5,7 @@ All notable changes to **`bil` (Bounded Invariant Logic)** will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v0.8.1] - 2026-11-07
 
 ### Added
 - **In-repo `z3` proof certificate checker (`src/proof_check.rs`, Phase 8.2).** Every `unsat` refutation returned by `z3` (both single queries and incremental `(push 1)`/`(pop 1)` batches in `verify`, `solve --subsumes`, and `model-check --bmc`) is verified by requesting `(set-option :produce-proofs true)` and `(get-proof)` and checking the natural-deduction / resolution proof DAG in `check_z3_proof` (`asserted`, `hypothesis`, `lemma`, `mp`/`mp~`, `unit-resolution`, `and-elim`, `not-or-elim`, `refl`, `symm`, `commutativity`, `trans`/`trans*`, recursive `monotonicity`, `rewrite`, `def-axiom`, `quant-inst`/`quant-intro`/`elim-unused`, and GCD-tightened Fourier-Motzkin checking of `(_ th-lemma arith ...)` steps) down to a root conclusion of `false` with zero undischarged hypotheses. Any `unsat` response without a valid proof certificate is downgraded to `Verdict::Unknown`.

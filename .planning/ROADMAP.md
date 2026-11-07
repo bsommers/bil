@@ -17,7 +17,7 @@ Milestones 1 to 8 are released and match the git tags `v0.1.0` to `v0.8.0`. `v0.
 | 5 | v0.5.0 | Strict Exit Codes, CLI Validation & Type Soundness | Released |
 | 6 | v0.6.0 | CI Gate, Counterexample Values & Hardening | Released |
 | 7 | v0.7.0 | Timed Guards, SMT Unfolding, Recursion & System to Verus Refinement | Released 2026-10-29 (patch v0.7.1) |
-| 8 | v0.8.0 | Solver independence (`bil-smt`) | Released 2026-11-06 |
+| 8 | v0.8.0 | Solver independence (`bil-smt`) & `z3` proof checking | Released 2026-11-06 (patch v0.8.1) |
 
 Milestones 3 to 6 were not in the earlier roadmap. They are filled in from `CHANGELOG.md` and the git tags. Task lines for them are shortened summaries; the CHANGELOG entry for each release has the detail.
 
