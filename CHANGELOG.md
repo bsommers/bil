@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **In-repo `z3` proof certificate checker (`src/proof_check.rs`, Phase 8.2).** Every `unsat` refutation returned by `z3` (both single queries and incremental `(push 1)`/`(pop 1)` batches in `verify`, `solve --subsumes`, and `model-check --bmc`) is verified by requesting `(set-option :produce-proofs true)` and `(get-proof)` and checking the natural-deduction / resolution proof DAG in `check_z3_proof` (`asserted`, `hypothesis`, `lemma`, `mp`/`mp~`, `unit-resolution`, `and-elim`, `not-or-elim`, `refl`, `symm`, `commutativity`, `trans`/`trans*`, recursive `monotonicity`, `rewrite`, `def-axiom`, `quant-inst`/`quant-intro`/`elim-unused`, and GCD-tightened Fourier-Motzkin checking of `(_ th-lemma arith ...)` steps) down to a root conclusion of `false` with zero undischarged hypotheses. Any `unsat` response without a valid proof certificate is downgraded to `Verdict::Unknown`.
+
 ### Changed
 - **`bil solve` and `bil model-check --bmc` exit `1` when no verdict is produced.** When `bil solve` (or `bil solve --subsumes`) gets `unknown` or `skipped` instead of a `sat`/`unsat` verdict, or when `bil model-check --bmc` prints `[BMC INCONCLUSIVE]`, the CLI now exits `1` instead of `0` (matching `bil verify`). When `--prover auto` finds no external solver and `bil-smt` returns `unknown` on an out-of-fragment query, the diagnostic reports `bil-smt` with `(no external solver found)` instead of naming `vampire`.
 

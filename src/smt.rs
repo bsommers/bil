@@ -1,4 +1,7 @@
 pub use crate::bil_smt::{instantiate_entity_quantifiers, run_bil_smt, OutOfFragment};
+pub use crate::proof_check::{
+    check_z3_proof, check_z3_proof_batch, verify_z3_unsat_script, ProofCheckError, ProofSummary,
+};
 use crate::ast::*;
 use crate::ontology::OntologyRegistry;
 use serde::Serialize;
@@ -304,6 +307,32 @@ pub fn run_smt_incremental_batch_with_prover(
         }
     }
     if verdicts.len() == refutation_assertions.len() {
+        let unsat_count = verdicts
+            .iter()
+            .filter(|&&v| v == Verdict::Inconsistent)
+            .count();
+        if res.prover == "z3" && unsat_count > 0 {
+            let mut proof_script = String::from("(set-option :produce-proofs true)\n");
+            proof_script.push_str(base_theory);
+            if !proof_script.ends_with('\n') {
+                proof_script.push('\n');
+            }
+            for (assertion, &v) in refutation_assertions.iter().zip(verdicts.iter()) {
+                if v == Verdict::Inconsistent {
+                    proof_script.push_str("(push 1)\n");
+                    proof_script.push_str(&format!("(assert {})\n", assertion));
+                    proof_script.push_str("(check-sat)\n(get-proof)\n(pop 1)\n");
+                }
+            }
+            let proof_res = run_smt_prover(Prover::Z3, &proof_script);
+            if check_z3_proof_batch(&proof_script, &proof_res.stdout, unsat_count).is_err() {
+                for v in &mut verdicts {
+                    if *v == Verdict::Inconsistent {
+                        *v = Verdict::Unknown;
+                    }
+                }
+            }
+        }
         Some((res.prover, verdicts))
     } else {
         None
@@ -651,6 +680,27 @@ fn run_single_binary(bin_name: &str, args: &[&str], smt2_input: &str) -> ProverR
                 verdict = Verdict::Unknown;
                 detail = format!("{} returned unknown/timeout", bin_name);
                 break;
+            }
+        }
+    }
+
+    if bin_name == "z3"
+        && verdict == Verdict::Inconsistent
+        && !smt2_input.contains("(push ")
+        && !smt2_input.contains("(get-proof)")
+    {
+        match verify_z3_unsat_script(smt2_input, |proof_script| {
+            run_single_binary("z3", args, proof_script)
+        }) {
+            Ok(summary) => {
+                detail = format!(
+                    "z3 proved unsatisfiable (unsat, proof checked: {} steps)",
+                    summary.steps
+                );
+            }
+            Err(err) => {
+                verdict = Verdict::Unknown;
+                detail = format!("z3 proof check failed: {}", err);
             }
         }
     }

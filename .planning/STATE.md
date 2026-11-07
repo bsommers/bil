@@ -11,6 +11,6 @@ Numbering and release mapping: see `.planning/ROADMAP.md`. Milestone N ships as 
   - 5 (v0.5.0): strict exit codes, CLI validation, type soundness
   - 6 (v0.6.0): `scripts/ci.sh` gate, SMT counterexample values, hardening
   - 7 (v0.7.0, patch v0.7.1): timed guards, SMT unfolding of user functions, recursion by `variant`, sample budget, `bil emit-verus` refinement of `system` blocks, project site
-  - 8 (v0.8.0): in-repo `bil-smt` decision procedure (`src/bil_smt.rs`, `--prover bil-smt`, `--prover auto` fallback), repo-wide differential soundness gate against `z3`, solver-free domain verification
-- **Next Milestone**: Phase 8.2 (proof checking, not scheduled). See `docs/SOLVER-CONSIDERATIONS.md` and `docs/SOLVER-MEASUREMENT.md`.
+  - 8 (v0.8.0): in-repo `bil-smt` decision procedure (`src/bil_smt.rs`, `--prover bil-smt`, `--prover auto` fallback), repo-wide differential soundness gate against `z3`, solver-free domain verification; Phase 8.2 (`src/proof_check.rs`): in-repo `z3` proof certificate checker for all `z3` `unsat` refutations
+- **Next Milestone**: Milestone 9 (unscheduled). See `docs/SOLVER-CONSIDERATIONS.md` and `docs/SOLVER-MEASUREMENT.md`.
 - **Test status**: run `scripts/ci.sh` (clippy `-D warnings`, tests under coverage with a 78% floor, Verus tests when `verus` is installed, `cargo audit`). Figures from the last run are in the release tag message.

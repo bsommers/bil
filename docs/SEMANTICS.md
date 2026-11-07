@@ -32,6 +32,13 @@ All three executable backends enforce identical **64-bit signed two's-complement
 - **Finite Herbrand Instantiation & Ackermann Reduction**: Because no function symbol constructs new `Entity` terms and no existential quantifier over `Entity` appears, a universally quantified `Entity` formula is equisatisfiable with its conjunction over the declared `Entity` constants (or a single fresh witness constant when none are declared). Uninterpreted functions over `Entity` are reduced to `QF_LIA` via Ackermann congruence constraints and decided by DPLL(T) + exact Fourier-Motzkin / Omega elimination (`i128`), with every `sat` assignment checked against the original assertions before being reported.
 - **Fail-Closed Outside the Fragment**: Any query using `Real`, nonlinear multiplication, division/modulo by a variable, `exists`, or `forall` over `Int` (such as unfolded recursive functions with a `variant`) is rejected with `Verdict::Unknown` (`outside bil-smt fragment: ...`), never a guess.
 
+### 1.4 `z3` Proof Certificate Checking (`src/proof_check.rs`)
+Whenever `z3` returns `unsat` (`Verdict::Inconsistent`) for a refutation query or incremental `(push 1)`/`(pop 1)` batch, `src/smt.rs` extracts `z3`'s `(get-proof)` certificate under `(set-option :produce-proofs true)` and checks the proof DAG in `src/proof_check.rs`:
+- **Structural & Propositional Rules**: `asserted` (rejecting `(asserted false)` unless `(assert false)` is in the input script), `hypothesis`, `lemma` (hypothesis discharge), `mp`/`mp~`, `unit-resolution`, `and-elim`, `not-or-elim`, `true-axiom`, `iff-true`, `iff-false`, `def-axiom` (propositional and `ite` branch tautologies), and quantifier rules (`quant-inst`, `quant-intro`, `elim-unused`).
+- **Equality & Congruence Rules**: `refl`, `symm`, `commutativity`, `trans`/`trans*`, and recursive `monotonicity`.
+- **Arithmetic Theory Lemmas (`(_ th-lemma arith ...)`)**: Verified by negating the lemma conclusion against its sub-proof premises, propagating tight single-variable constant bounds (`x >= c /\ x <= c => x = c`), injecting Euclidean `div`/`mod` range axioms, splitting negated equalities, and proving unsatisfiability via GCD-tightened Fourier-Motzkin elimination (`i128`).
+- **Root Acceptance Gate**: The root step must conclude `false` with zero undischarged hypotheses; otherwise `Verdict::Inconsistent` is downgraded to `Verdict::Unknown`.
+
 ---
 
 ## 2. Open-World vs. Closed-World Concept Quantification

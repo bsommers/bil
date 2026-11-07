@@ -191,6 +191,11 @@ fn broken_solver_output_is_never_reported_as_proved() {
             "echo 'segmentation fault (core dumped) unsatisfiable?'",
         ),
         ("timeout", "sleep 5\necho unsat"),
+        ("unsat-without-proof", "echo unsat"),
+        (
+            "forged-asserted-false-proof",
+            "echo unsat\necho '((proof (asserted false)))'",
+        ),
     ];
     for (name, body) in cases {
         let dir = scratch_dir(name);
