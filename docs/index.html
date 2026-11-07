@@ -183,7 +183,7 @@ footer .r{margin-left:auto}
     <div>
       <p class="eyebrow">[ Bounded · Invariant · Logic ]</p>
       <h1>Write the specification.<br><span class="g">Check it.</span></h1>
-      <p class="lede">bil is a statically typed language for writing a specification next to its implementation and checking that they agree. It has guarded commands (<code>if … fi</code>, <code>do … od</code>), refinement, first-order logic, and <code>system</code> models of concurrent state machines. Checks run through weakest preconditions, the Z3 solver, and an explicit-state model checker. It can also emit Verus code.</p>
+      <p class="lede">bil is a statically typed language for writing a specification next to its implementation and checking that they agree. It has guarded commands (<code>if … fi</code>, <code>do … od</code>), refinement, first-order logic, and <code>system</code> models of concurrent state machines. Checks run through weakest preconditions, the built-in <code>bil-smt</code> solver or Z3 (with proof certificate checking), and an explicit-state model checker. It can also emit Verus code.</p>
       <div class="cta">
         <a class="btn pri" href="https://github.com/bsommers/bil">View on GitHub →</a>
         <a class="btn" href="whitepaper/bil-white-paper.html">White paper</a>
@@ -224,7 +224,7 @@ footer .r{margin-left:auto}
       </svg>
       <div class="tag">Bounded</div>
       <h3>Proved or sampled, and it says which</h3>
-      <p>Each proof obligation is reported as <code>PROVED</code> (Z3) or <code>BOUNDED</code>, with the number of samples tried. <code>bil verify</code> exits 1 when a result is only <code>BOUNDED</code>, unless you pass <code>--allow-bounded</code>.</p>
+      <p>Each proof obligation is reported as <code>PROVED</code> (Z3 with a checked proof certificate, or built-in <code>bil-smt</code>) or <code>BOUNDED</code>, with the number of samples tried. <code>bil verify</code> exits 1 when a result is only <code>BOUNDED</code>, unless you pass <code>--allow-bounded</code>.</p>
     </div>
     <div>
       <svg class="glyph" viewBox="0 0 120 56" fill="none" stroke="url(#g2)" stroke-width="3" stroke-linecap="round" aria-hidden="true">
@@ -265,7 +265,7 @@ footer .r{margin-left:auto}
     <div class="node"><div class="t">VIR</div><p>Marks each node as spec, proof or exec. Holds the verification conditions and system transitions.</p></div>
     <div class="arrow">→</div>
     <div class="outs">
-      <div class="node"><div class="t">verify</div><span>wp · z3</span></div>
+      <div class="node"><div class="t">verify</div><span>wp · z3 · bil-smt</span></div>
       <div class="node"><div class="t">model-check</div><span>BFS · LTL</span></div>
       <div class="node"><div class="t">emit-verus</div><span>step_i · next</span></div>
       <div class="node"><div class="t">vm · build</div><span>from LIR</span></div>
@@ -361,8 +361,8 @@ Max depth: 3 | Max nondeterministic branching: 2
     <thead><tr><th>Command</th><th>What it does</th></tr></thead>
     <tbody>
       <tr><td>check</td><td>OntoLogic DAG, contradiction linter and Hindley–Milner type check.</td></tr>
-      <tr><td>solve</td><td>Z3 / CVC5 ontology consistency and subsumption (<code>--subsumes C P</code>).</td></tr>
-      <tr><td>verify</td><td>Dijkstra weakest preconditions, refinement and <code>proof</code> lemmas. Bounded and Z3.</td></tr>
+      <tr><td>solve</td><td>Z3 / CVC5 / <code>bil-smt</code> ontology consistency and subsumption (<code>--subsumes C P</code>).</td></tr>
+      <tr><td>verify</td><td>Dijkstra weakest preconditions, refinement and <code>proof</code> lemmas. Bounded, Z3 (proof-checked) and built-in <code>bil-smt</code>.</td></tr>
       <tr><td>model-check</td><td>Explicit-state search with LTL (<code>~&gt;</code>, <code>eventually</code>), deadlock freedom and timed <code>deadline</code>s. <code>--bmc</code> for symbolic.</td></tr>
       <tr><td>run · vm · build</td><td>Tree-walk interpreter, bytecode VM on ghost-erased LIR, standalone native binary.</td></tr>
       <tr><td>emit-verus</td><td>Verus Rust. A <code>system</code> becomes a <code>step_&lt;i&gt;</code> function per transition plus a <code>next</code> relation.</td></tr>
