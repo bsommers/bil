@@ -511,6 +511,12 @@ fn check_term(
                     if joined == SmtSort::Int && l_const.is_none() && r_const.is_none() {
                         return Err(OutOfFragment::NonlinearMultiplication);
                     }
+                    if joined == SmtSort::Real
+                        && !is_ground_numeric(&items[1], scope, locals)
+                        && !is_ground_numeric(&items[2], scope, locals)
+                    {
+                        return Err(OutOfFragment::NonlinearMultiplication);
+                    }
                     Ok(joined)
                 }
                 "/" => {
@@ -524,6 +530,9 @@ fn check_term(
                             return Err(OutOfFragment::TypeMismatch("/ expects Real".into()));
                         }
                     }
+                    if items[2..].iter().any(|d| !is_ground_numeric(d, scope, locals)) {
+                        return Err(OutOfFragment::NonConstantDivMod);
+                    }
                     Ok(SmtSort::Real)
                 }
                 "to_real" => {
@@ -533,6 +542,11 @@ fn check_term(
                     let s = check_term(&items[1], scope, locals, has_quantifier)?;
                     if s != SmtSort::Int && s != SmtSort::Real {
                         return Err(OutOfFragment::TypeMismatch("to_real expects Int".into()));
+                    }
+                    if s == SmtSort::Int && !is_ground_numeric(&items[1], scope, locals) {
+                        return Err(OutOfFragment::UnsupportedTerm(
+                            "to_real of a non-constant Int".into(),
+                        ));
                     }
                     Ok(SmtSort::Real)
                 }
@@ -672,6 +686,32 @@ fn join_numeric(args: &[(SmtSort, bool)]) -> Option<SmtSort> {
         return Some(SmtSort::Real);
     }
     None
+}
+
+/// True when `expr` is a ground numeric term (numerals combined with `+ - * /` and
+/// `to_real`), so it lowers to a constant. Keeps nonlinear `Real` products, division by
+/// a variable and `to_real` of an `Int` variable out of the fragment.
+fn is_ground_numeric(
+    expr: &SExpr,
+    scope: &Scope,
+    locals: &BTreeMap<String, (SmtSort, Option<i64>)>,
+) -> bool {
+    if is_const_int(expr, scope, locals).is_some() {
+        return true;
+    }
+    match expr {
+        SExpr::Atom(a) => {
+            a.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && a.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && a.bytes().filter(|b| *b == b'.').count() <= 1
+        }
+        SExpr::List(items) => match items.first() {
+            Some(SExpr::Atom(h)) if matches!(h.as_str(), "+" | "-" | "*" | "/" | "to_real") => {
+                items.len() > 1 && items[1..].iter().all(|e| is_ground_numeric(e, scope, locals))
+            }
+            _ => false,
+        },
+    }
 }
 
 fn is_const_int(
@@ -4161,6 +4201,10 @@ mod tests {
             // Real is supported (QF_LRA), but `to_int` / `is_int` are not
             "(set-logic ALL)\n(declare-const x Real)\n(assert (= (to_int x) 1))\n(check-sat)",
             "(set-logic ALL)\n(declare-const x Real)\n(assert (is_int x))\n(check-sat)",
+            // Nonlinear Real product, division by a Real variable, to_real of an Int variable
+            "(set-logic ALL)\n(declare-const x Real)\n(declare-const y Real)\n(assert (> (* x y) 1.0))\n(check-sat)",
+            "(set-logic ALL)\n(declare-const x Real)\n(declare-const y Real)\n(assert (> (/ x y) 1.0))\n(check-sat)",
+            "(set-logic ALL)\n(declare-const n Int)\n(assert (> (to_real n) 1.0))\n(check-sat)",
             // Uninterpreted function with a Real result
             "(set-logic ALL)\n(declare-sort Entity 0)\n(declare-fun r (Entity) Real)\n(check-sat)",
             // Int variable mixed with a Real operand needs mixed integrality reasoning
