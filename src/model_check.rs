@@ -78,6 +78,8 @@ fn encode_value_canonical(v: &Value, out: &mut String) {
     match v {
         Value::Int(n) => out.push_str(&format!("I:{};", n)),
         Value::Float(f) => out.push_str(&format!("F:{};", f.to_bits())),
+        // Normalized form (den > 0, lowest terms), so equal rationals share one key.
+        Value::Rat(r) => out.push_str(&format!("Q:{}/{};", r.num, r.den)),
         Value::Bool(b) => out.push_str(if *b { "B:1;" } else { "B:0;" }),
         Value::Str(s) => out.push_str(&format!("S:{}:{};", s.len(), s)),
         Value::Unit => out.push_str("U;"),
@@ -960,6 +962,10 @@ mod tests {
             Value::Float(1.0),
             Value::Float(0.0),
             Value::Float(-0.0),
+            Value::Rat(crate::rat::Rat::new(1, 2).unwrap()),
+            Value::Rat(crate::rat::Rat::new(-1, 2).unwrap()),
+            Value::Rat(crate::rat::Rat::new(2, 1).unwrap()),
+            Value::Rat(crate::rat::Rat::ZERO),
             Value::Bool(true),
             Value::Str("1".into()),
             Value::Str("1;".into()),

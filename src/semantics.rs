@@ -59,6 +59,7 @@ pub fn eval_unary_value(op: UnaryOp, val: Value) -> Result<Value, String> {
         (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
         (UnaryOp::Neg, Value::Int(i)) => int_neg(i).map(Value::Int),
         (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
+        (UnaryOp::Neg, Value::Rat(r)) => r.checked_neg().map(Value::Rat),
         (_, other) => Err(format!("Invalid unary operation on {}", other)),
     }
 }
@@ -80,6 +81,10 @@ pub fn eval_binary_value(op: BinOp, left: Value, right: Value) -> Result<Value, 
         (BinOp::Le, Value::Float(a), Value::Float(b)) => Ok(Value::Bool(a <= b)),
         (BinOp::Gt, Value::Float(a), Value::Float(b)) => Ok(Value::Bool(a > b)),
         (BinOp::Ge, Value::Float(a), Value::Float(b)) => Ok(Value::Bool(a >= b)),
+        (BinOp::Lt, Value::Rat(a), Value::Rat(b)) => Ok(Value::Bool(a.compare(b).is_lt())),
+        (BinOp::Le, Value::Rat(a), Value::Rat(b)) => Ok(Value::Bool(a.compare(b).is_le())),
+        (BinOp::Gt, Value::Rat(a), Value::Rat(b)) => Ok(Value::Bool(a.compare(b).is_gt())),
+        (BinOp::Ge, Value::Rat(a), Value::Rat(b)) => Ok(Value::Bool(a.compare(b).is_ge())),
         (BinOp::In, elem, Value::List(list)) => Ok(Value::Bool(list.contains(&elem))),
         (BinOp::Range, Value::Int(a), Value::Int(b)) => {
             if b > a && (b as i128 - a as i128) > 100_000 {
@@ -108,6 +113,10 @@ pub fn eval_binary_value(op: BinOp, left: Value, right: Value) -> Result<Value, 
         (BinOp::Sub, Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
         (BinOp::Mul, Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
         (BinOp::Div, Value::Float(a), Value::Float(b)) => Ok(Value::Float(a / b)),
+        (BinOp::Add, Value::Rat(a), Value::Rat(b)) => a.checked_add(b).map(Value::Rat),
+        (BinOp::Sub, Value::Rat(a), Value::Rat(b)) => a.checked_sub(b).map(Value::Rat),
+        (BinOp::Mul, Value::Rat(a), Value::Rat(b)) => a.checked_mul(b).map(Value::Rat),
+        (BinOp::Div, Value::Rat(a), Value::Rat(b)) => a.checked_div(b).map(Value::Rat),
         (BinOp::Add, Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{}{}", a, b))),
         (op, l, r) => Err(format!("Unsupported binary op {} on {} and {}", op, l, r)),
     }

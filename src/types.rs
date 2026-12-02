@@ -8,6 +8,7 @@ use std::fmt;
 pub enum Type {
     Int,
     Float,
+    Rat,
     Bool,
     Str,
     Unit,
@@ -24,6 +25,7 @@ impl fmt::Display for Type {
         match self {
             Type::Int => write!(f, "Int"),
             Type::Float => write!(f, "Float"),
+            Type::Rat => write!(f, "Rat"),
             Type::Bool => write!(f, "Bool"),
             Type::Str => write!(f, "String"),
             Type::Unit => write!(f, "Unit"),
@@ -227,6 +229,7 @@ impl TypeEnv {
             TypeExpr::Named(n) => match n.as_str() {
                 "Int" | "Integer" => Ok(Type::Int),
                 "Float" | "Double" => Ok(Type::Float),
+                "Rat" => Ok(Type::Rat),
                 "Bool" | "Boolean" => Ok(Type::Bool),
                 "String" | "Str" => Ok(Type::Str),
                 "Unit" => Ok(Type::Unit),
@@ -589,8 +592,8 @@ impl TypeEnv {
                     UnaryOp::Not => self.unify(&t, &Type::Bool, span),
                     UnaryOp::Neg => {
                         let applied = self.apply(&t);
-                        if applied == Type::Float {
-                            Ok(Type::Float)
+                        if applied == Type::Float || applied == Type::Rat {
+                            Ok(applied)
                         } else {
                             self.unify(&t, &Type::Int, span)
                         }
@@ -620,10 +623,10 @@ impl TypeEnv {
                     let rt = self.infer_expr(right, local, span)?;
                     let u = self.unify(&lt, &rt, span)?;
                     match self.apply(&u) {
-                        Type::Int | Type::Float | Type::Var(_) => Ok(Type::Bool),
+                        Type::Int | Type::Float | Type::Rat | Type::Var(_) => Ok(Type::Bool),
                         other => Err(TypeError {
                             message: format!(
-                                "Comparison operator '{}' requires numeric operands (Int or Float), found {}",
+                                "Comparison operator '{}' requires numeric operands (Int, Float or Rat), found {}",
                                 op, other
                             ),
                             span,
@@ -658,10 +661,10 @@ impl TypeEnv {
                     let u = self.unify(&lt, &rt, span)?;
                     let resolved = self.apply(&u);
                     match resolved {
-                        Type::Int | Type::Float | Type::Var(_) => Ok(resolved),
+                        Type::Int | Type::Float | Type::Rat | Type::Var(_) => Ok(resolved),
                         other => Err(TypeError {
                             message: format!(
-                                "Arithmetic operator '{}' requires numeric operands (Int or Float), found {}",
+                                "Arithmetic operator '{}' requires numeric operands (Int, Float or Rat), found {}",
                                 op, other
                             ),
                             span,
@@ -674,10 +677,12 @@ impl TypeEnv {
                     let u = self.unify(&lt, &rt, span)?;
                     let resolved = self.apply(&u);
                     match resolved {
-                        Type::Int | Type::Float | Type::Str | Type::Var(_) => Ok(resolved),
+                        Type::Int | Type::Float | Type::Rat | Type::Str | Type::Var(_) => {
+                            Ok(resolved)
+                        }
                         other => Err(TypeError {
                             message: format!(
-                                "Operator '+' requires numeric (Int, Float) or String operands, found {}",
+                                "Operator '+' requires numeric (Int, Float, Rat) or String operands, found {}",
                                 other
                             ),
                             span,
@@ -988,6 +993,27 @@ impl TypeEnv {
                             let t2 = self.infer_expr(&args[1], local, span)?;
                             self.unify(&t2, &Type::Str, span)?;
                             return Ok(Type::Bool);
+                        }
+                        // `min`/`max`/`abs` are overloaded: Int by default, Rat when an
+                        // argument is already known to be a Rat.
+                        crate::builtins::BuiltinFn::Min | crate::builtins::BuiltinFn::Max
+                            if args.len() == 2 && !args.iter().any(|a| matches!(a, Expr::Placeholder)) =>
+                        {
+                            let t0 = self.infer_expr(&args[0], local, span)?;
+                            let t1 = self.infer_expr(&args[1], local, span)?;
+                            if self.apply(&t0) == Type::Rat || self.apply(&t1) == Type::Rat {
+                                self.unify(&t0, &Type::Rat, span)?;
+                                self.unify(&t1, &Type::Rat, span)?;
+                                return Ok(Type::Rat);
+                            }
+                        }
+                        crate::builtins::BuiltinFn::Abs
+                            if args.len() == 1 && !matches!(args[0], Expr::Placeholder) =>
+                        {
+                            let t0 = self.infer_expr(&args[0], local, span)?;
+                            if self.apply(&t0) == Type::Rat {
+                                return Ok(Type::Rat);
+                            }
                         }
                         crate::builtins::BuiltinFn::Count if args.len() == 1 => {
                             let t = self.infer_expr(&args[0], local, span)?;

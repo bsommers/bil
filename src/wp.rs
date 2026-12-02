@@ -3,7 +3,7 @@ use crate::eval::{Interpreter, Value};
 pub use crate::expr_utils::{extract_int_constants, format_expr_concise, free_vars, subst_expr};
 use crate::ontology::OntologyRegistry;
 use crate::smt::{
-    attach_model, emit_vc_smt2, emit_vc_smt2_header, evaluate_vc_agreement, vc_to_smt,
+    attach_model, emit_vc_smt2, emit_vc_smt2_header, evaluate_vc_agreement, vc_to_smt_with_params,
     parse_smt_model, run_smt_incremental_batch_with_prover, run_smt_prover, AgreementOutcome,
     Prover, ProverResult, Verdict,
 };
@@ -368,7 +368,7 @@ fn build_vc_obligations_batch(
     );
     let refutations_opt: Option<Vec<String>> = specs
         .iter()
-        .map(|(_, _, vc)| vc_to_smt(program, ontology, vc).map(|s| format!("(not {})", s)))
+        .map(|(_, _, vc)| vc_to_smt_with_params(program, ontology, &union_params, vc).map(|s| format!("(not {})", s)))
         .collect();
 
     let batch_smt = match (header_opt, refutations_opt) {
@@ -1167,6 +1167,10 @@ fn sample_domain_for_type(
                 set.into_iter().map(Value::Int).collect()
             }
             "Float" | "Double" => vec![Value::Float(-1.0), Value::Float(0.0), Value::Float(1.0)],
+            "Rat" => {
+                let r = |n, d| Value::Rat(crate::rat::Rat::new(n, d).expect("nonzero denominator"));
+                vec![r(-1, 1), r(0, 1), r(1, 2), r(1, 1)]
+            }
             "Bool" | "Boolean" => vec![Value::Bool(false), Value::Bool(true)],
             "String" | "Str" => vec![Value::Str(String::new()), Value::Str("id-1".into())],
             other => {

@@ -16,6 +16,9 @@ pub enum BuiltinFn {
     Count,
     Sum,
     IsA,
+    Rat,
+    Num,
+    Den,
 }
 
 impl BuiltinFn {
@@ -26,6 +29,9 @@ impl BuiltinFn {
         BuiltinFn::Count,
         BuiltinFn::Sum,
         BuiltinFn::IsA,
+        BuiltinFn::Rat,
+        BuiltinFn::Num,
+        BuiltinFn::Den,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -36,6 +42,9 @@ impl BuiltinFn {
             "count" => Some(BuiltinFn::Count),
             "sum" => Some(BuiltinFn::Sum),
             "is_a" => Some(BuiltinFn::IsA),
+            "rat" => Some(BuiltinFn::Rat),
+            "num" => Some(BuiltinFn::Num),
+            "den" => Some(BuiltinFn::Den),
             _ => None,
         }
     }
@@ -48,13 +57,20 @@ impl BuiltinFn {
             BuiltinFn::Count => "count",
             BuiltinFn::Sum => "sum",
             BuiltinFn::IsA => "is_a",
+            BuiltinFn::Rat => "rat",
+            BuiltinFn::Num => "num",
+            BuiltinFn::Den => "den",
         }
     }
 
     pub fn arity(&self) -> usize {
         match self {
-            BuiltinFn::Abs | BuiltinFn::Count | BuiltinFn::Sum => 1,
-            BuiltinFn::Min | BuiltinFn::Max | BuiltinFn::IsA => 2,
+            BuiltinFn::Abs
+            | BuiltinFn::Count
+            | BuiltinFn::Sum
+            | BuiltinFn::Num
+            | BuiltinFn::Den => 1,
+            BuiltinFn::Min | BuiltinFn::Max | BuiltinFn::IsA | BuiltinFn::Rat => 2,
         }
     }
 
@@ -67,6 +83,8 @@ impl BuiltinFn {
             }
             BuiltinFn::Abs => Some((vec![Type::Int], Type::Int)),
             BuiltinFn::Sum => Some((vec![Type::List(Box::new(Type::Int))], Type::Int)),
+            BuiltinFn::Rat => Some((vec![Type::Int, Type::Int], Type::Rat)),
+            BuiltinFn::Num | BuiltinFn::Den => Some((vec![Type::Rat], Type::Int)),
             // `count` (`List<T> -> Int`) and `is_a` (`(C, String) -> Bool`) are polymorphic
             BuiltinFn::Count | BuiltinFn::IsA => None,
         }
@@ -85,15 +103,22 @@ impl BuiltinFn {
         match self {
             BuiltinFn::Min => match (&args[0], &args[1]) {
                 (Value::Int(a), Value::Int(b)) => Ok(Value::Int((*a).min(*b))),
-                _ => Err("min expects two Ints".into()),
+                (Value::Rat(a), Value::Rat(b)) => {
+                    Ok(Value::Rat(if a.compare(*b).is_le() { *a } else { *b }))
+                }
+                _ => Err("min expects two Ints or two Rats".into()),
             },
             BuiltinFn::Max => match (&args[0], &args[1]) {
                 (Value::Int(a), Value::Int(b)) => Ok(Value::Int((*a).max(*b))),
-                _ => Err("max expects two Ints".into()),
+                (Value::Rat(a), Value::Rat(b)) => {
+                    Ok(Value::Rat(if a.compare(*b).is_ge() { *a } else { *b }))
+                }
+                _ => Err("max expects two Ints or two Rats".into()),
             },
             BuiltinFn::Abs => match &args[0] {
                 Value::Int(a) => semantics::int_abs(*a).map(Value::Int),
-                _ => Err("abs expects an Int".into()),
+                Value::Rat(a) => a.checked_abs().map(Value::Rat),
+                _ => Err("abs expects an Int or a Rat".into()),
             },
             BuiltinFn::Count => match &args[0] {
                 Value::List(items) => Ok(Value::Int(items.len() as i64)),
@@ -110,6 +135,20 @@ impl BuiltinFn {
                     Ok(Value::Int(total))
                 }
                 _ => Err("sum expects List<Int>".into()),
+            },
+            BuiltinFn::Rat => match (&args[0], &args[1]) {
+                (Value::Int(n), Value::Int(d)) => {
+                    crate::rat::Rat::new(*n as i128, *d as i128).map(Value::Rat)
+                }
+                _ => Err("rat expects two Ints".into()),
+            },
+            BuiltinFn::Num => match &args[0] {
+                Value::Rat(r) => r.num_i64().map(Value::Int),
+                _ => Err("num expects a Rat".into()),
+            },
+            BuiltinFn::Den => match &args[0] {
+                Value::Rat(r) => r.den_i64().map(Value::Int),
+                _ => Err("den expects a Rat".into()),
             },
             BuiltinFn::IsA => match (&args[0], &args[1]) {
                 (Value::ConceptInstance { concept, .. }, Value::Str(target)) => {
@@ -145,7 +184,14 @@ impl BuiltinFn {
                     None
                 }
             }
-            BuiltinFn::Count | BuiltinFn::Sum => None,
+            // `rat(n, d)` is `(/ (to_real n) (to_real d))`; the symbolic encoder in `smt` lowers it
+            // (it needs argument types). `num`/`den` are not linearly expressible: unsupported.
+            BuiltinFn::Rat => {
+                let n = smt_args.first()?;
+                let d = smt_args.get(1)?;
+                Some(format!("(/ (to_real {}) (to_real {}))", n, d))
+            }
+            BuiltinFn::Count | BuiltinFn::Sum | BuiltinFn::Num | BuiltinFn::Den => None,
         }
     }
 }
