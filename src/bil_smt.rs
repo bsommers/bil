@@ -3,7 +3,7 @@
 //!
 //! ## Decidable Fragment (`Fragment`)
 //! An SMT-LIB2 script is in the `bil-smt` fragment iff:
-//! 1. **Sorts**: Only `Int`, `Bool`, `String` (only in equality/disequality and `ite`, or in
+//! 1. **Sorts**: Only `Int`, `Real`, `Bool`, `String` (only in equality/disequality and `ite`, or in
 //!    `declare-fun`/`declare-const` signatures — no string concatenation, length, or regex), and
 //!    at most one uninterpreted sort `Entity`.
 //! 2. **Declarations**:
@@ -22,6 +22,15 @@
 //!    - Linear integer arithmetic: integer literals `n` and `(- n)`, unary `-`, binary `+`, `-`,
 //!      `*` where at least one operand is an integer literal constant, `div` and `mod` where the
 //!      divisor is a positive integer literal constant, `abs`, and comparisons `<`, `<=`, `>`, `>=`.
+//!    - Linear real arithmetic (`QF_LRA`): decimal literals (`0.5`), `(- r)`, `+`, `-`, `*` where at
+//!      least one operand is a constant, `(/ t c)` with a non-zero constant divisor (so `(/ 1.0 2.0)`
+//!      is the rational one half), `to_real` of a constant, `< <= > >= = distinct`, `ite` and `let` over
+//!      `Real`. Integer numerals are promoted in `Real` context. `Real` atoms are decided by exact
+//!      rational Fourier-Motzkin elimination (`i128`, checked) with *no* integer tightening and exact
+//!      strictness tracking. Nonlinear products, division by a non-constant, `to_int`, `is_int`,
+//!      `to_real` of an `Int` variable (an `Int` variable mixed into a `Real` expression) and
+//!      functions with a `Real` result are outside the fragment (`unknown`). `Int` and `Real`
+//!      constants may coexist in one script as long as no term mixes them.
 //!    - String literals `"..."` (participating only in `=`, `distinct`, `ite`, `let`, or function
 //!      return values — decidable by finite constant/congruence numbering).
 //!    - Local bindings: `(let ((<var> <term>) ...) <body>)` where bound terms are in the fragment.
@@ -36,8 +45,11 @@
 //! fresh witness constant if none are declared). Replacing each `(forall ((x Entity)) body)` with the
 //! conjunction of its instances over those constants is equisatisfiable and produces a quantifier-free
 //! `QF_UFLIA` script, which is then lowered via Ackermannization and solved by DPLL(T) + exact `QF_LIA`
-//! (bound propagation + exact Fourier-Motzkin / Omega elimination with model verification).
+//! (bound propagation + exact Fourier-Motzkin / Omega elimination with model verification) and exact
+//! `QF_LRA` (rational Fourier-Motzkin). The two arithmetic theories share no variables, so a Boolean
+//! assignment is satisfiable iff both its integer and its real constraint sets are.
 
+use crate::rational::Rat;
 use crate::smt::{parse_sexprs, ProverResult, SExpr, Verdict};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -48,6 +60,7 @@ pub enum SmtSort {
     Bool,
     Entity,
     String,
+    Real,
 }
 
 impl SmtSort {
@@ -57,6 +70,7 @@ impl SmtSort {
             "Bool" => Some(SmtSort::Bool),
             "Entity" => Some(SmtSort::Entity),
             "String" => Some(SmtSort::String),
+            "Real" => Some(SmtSort::Real),
             _ => None,
         }
     }
@@ -205,6 +219,12 @@ pub fn instantiate_entity_quantifiers(smt2_input: &str) -> Result<String, OutOfF
                 } else {
                     if ret == SmtSort::Entity {
                         return Err(OutOfFragment::FunctionReturnsEntity(name.clone()));
+                    }
+                    if ret == SmtSort::Real {
+                        return Err(OutOfFragment::UnsupportedSort(format!(
+                            "Real result of function `{}`",
+                            name
+                        )));
                     }
                     let mut parsed_args = Vec::with_capacity(arg_sorts.len());
                     for a in arg_sorts {
@@ -368,6 +388,13 @@ fn check_term(
             if a.parse::<i64>().is_ok() {
                 return Ok(SmtSort::Int);
             }
+            if Rat::is_decimal_literal(a) {
+                return if Rat::parse_decimal(a).is_some() {
+                    Ok(SmtSort::Real)
+                } else {
+                    Err(OutOfFragment::UnsupportedTerm(format!("decimal literal `{}` out of range", a)))
+                };
+            }
             if a.starts_with('"') {
                 return Ok(SmtSort::String);
             }
@@ -416,10 +443,16 @@ fn check_term(
                     let l = check_term(&items[1], scope, locals, has_quantifier)?;
                     let r = check_term(&items[2], scope, locals, has_quantifier)?;
                     if l != r {
-                        return Err(OutOfFragment::TypeMismatch(format!(
-                            "{} sort {:?} vs {:?}",
-                            head, l, r
-                        )));
+                        let joined = join_numeric(&[
+                            (l, is_const_int(&items[1], scope, locals).is_some()),
+                            (r, is_const_int(&items[2], scope, locals).is_some()),
+                        ]);
+                        if joined.is_none() {
+                            return Err(OutOfFragment::TypeMismatch(format!(
+                                "{} sort {:?} vs {:?}",
+                                head, l, r
+                            )));
+                        }
                     }
                     Ok(SmtSort::Bool)
                 }
@@ -429,9 +462,13 @@ fn check_term(
                     }
                     let l = check_term(&items[1], scope, locals, has_quantifier)?;
                     let r = check_term(&items[2], scope, locals, has_quantifier)?;
-                    if l != SmtSort::Int || r != SmtSort::Int {
+                    let joined = join_numeric(&[
+                        (l, is_const_int(&items[1], scope, locals).is_some()),
+                        (r, is_const_int(&items[2], scope, locals).is_some()),
+                    ]);
+                    if joined.is_none() {
                         return Err(OutOfFragment::TypeMismatch(format!(
-                            "{} expects Int",
+                            "{} expects Int or Real",
                             head
                         )));
                     }
@@ -441,16 +478,14 @@ fn check_term(
                     if items.len() < 2 {
                         return Err(OutOfFragment::TypeMismatch(format!("{} arity", head)));
                     }
+                    let mut args = Vec::with_capacity(items.len() - 1);
                     for arg in &items[1..] {
                         let s = check_term(arg, scope, locals, has_quantifier)?;
-                        if s != SmtSort::Int {
-                            return Err(OutOfFragment::TypeMismatch(format!(
-                                "{} expects Int",
-                                head
-                            )));
-                        }
+                        args.push((s, is_const_int(arg, scope, locals).is_some()));
                     }
-                    Ok(SmtSort::Int)
+                    join_numeric(&args).ok_or_else(|| {
+                        OutOfFragment::TypeMismatch(format!("{} expects Int or Real", head))
+                    })
                 }
                 "abs" => {
                     if items.len() != 2 {
@@ -468,16 +503,40 @@ fn check_term(
                     }
                     let l = check_term(&items[1], scope, locals, has_quantifier)?;
                     let r = check_term(&items[2], scope, locals, has_quantifier)?;
-                    if l != SmtSort::Int || r != SmtSort::Int {
-                        return Err(OutOfFragment::TypeMismatch("* expects Int".into()));
-                    }
                     let l_const = is_const_int(&items[1], scope, locals);
                     let r_const = is_const_int(&items[2], scope, locals);
-                    if l_const.is_none() && r_const.is_none() {
+                    let joined = join_numeric(&[(l, l_const.is_some()), (r, r_const.is_some())])
+                        .ok_or_else(|| OutOfFragment::TypeMismatch("* expects Int or Real".into()))?;
+                    // Real products are checked for linearity (a constant factor) during lowering.
+                    if joined == SmtSort::Int && l_const.is_none() && r_const.is_none() {
                         return Err(OutOfFragment::NonlinearMultiplication);
                     }
-                    Ok(SmtSort::Int)
+                    Ok(joined)
                 }
+                "/" => {
+                    if items.len() != 3 {
+                        return Err(OutOfFragment::TypeMismatch("/ arity".into()));
+                    }
+                    for arg in &items[1..] {
+                        let s = check_term(arg, scope, locals, has_quantifier)?;
+                        let int_const = is_const_int(arg, scope, locals).is_some();
+                        if !(s == SmtSort::Real || (s == SmtSort::Int && int_const)) {
+                            return Err(OutOfFragment::TypeMismatch("/ expects Real".into()));
+                        }
+                    }
+                    Ok(SmtSort::Real)
+                }
+                "to_real" => {
+                    if items.len() != 2 {
+                        return Err(OutOfFragment::TypeMismatch("to_real arity".into()));
+                    }
+                    let s = check_term(&items[1], scope, locals, has_quantifier)?;
+                    if s != SmtSort::Int && s != SmtSort::Real {
+                        return Err(OutOfFragment::TypeMismatch("to_real expects Int".into()));
+                    }
+                    Ok(SmtSort::Real)
+                }
+                "to_int" | "is_int" => Err(OutOfFragment::UnsupportedTerm(head.clone())),
                 "div" | "mod" => {
                     if items.len() != 3 {
                         return Err(OutOfFragment::NonConstantDivMod);
@@ -499,10 +558,17 @@ fn check_term(
                     let c = check_term(&items[1], scope, locals, has_quantifier)?;
                     let t = check_term(&items[2], scope, locals, has_quantifier)?;
                     let e = check_term(&items[3], scope, locals, has_quantifier)?;
-                    if c != SmtSort::Bool || t != e {
+                    if c != SmtSort::Bool {
                         return Err(OutOfFragment::TypeMismatch("ite sort mismatch".into()));
                     }
-                    Ok(t)
+                    if t == e {
+                        return Ok(t);
+                    }
+                    join_numeric(&[
+                        (t, is_const_int(&items[2], scope, locals).is_some()),
+                        (e, is_const_int(&items[3], scope, locals).is_some()),
+                    ])
+                    .ok_or_else(|| OutOfFragment::TypeMismatch("ite sort mismatch".into()))
                 }
                 "let" => {
                     if items.len() != 3 {
@@ -589,6 +655,23 @@ fn check_term(
             }
         }
     }
+}
+
+/// Sort of an arithmetic operator applied to arguments of the given `(sort, is-Int-constant)`:
+/// all-`Int` stays `Int`; any `Real` promotes `Int` *constants* (as `z3` does) but an `Int`
+/// variable mixed with `Real` is rejected (it would need `to_real` and mixed integrality
+/// reasoning, which `bil-smt` does not decide).
+fn join_numeric(args: &[(SmtSort, bool)]) -> Option<SmtSort> {
+    if args.iter().all(|(s, _)| *s == SmtSort::Int) {
+        return Some(SmtSort::Int);
+    }
+    if args
+        .iter()
+        .all(|(s, c)| *s == SmtSort::Real || (*s == SmtSort::Int && *c))
+    {
+        return Some(SmtSort::Real);
+    }
+    None
 }
 
 fn is_const_int(
@@ -844,12 +927,157 @@ fn normalize_leq_zero(expr: &LinExpr) -> Option<NormLeq> {
     }))
 }
 
+/// Linear real expression: `constant + sum_i coeffs[v_i] * r_{v_i}` over exact rationals
+/// (variables index the separate real-variable space).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RLin {
+    coeffs: BTreeMap<usize, Rat>,
+    constant: Rat,
+}
+
+impl RLin {
+    fn from_const(c: Rat) -> Self {
+        Self {
+            coeffs: BTreeMap::new(),
+            constant: c,
+        }
+    }
+
+    fn from_var(v: usize) -> Self {
+        let mut coeffs = BTreeMap::new();
+        coeffs.insert(v, Rat::ONE);
+        Self {
+            coeffs,
+            constant: Rat::ZERO,
+        }
+    }
+
+    fn add(&self, other: &Self) -> Option<Self> {
+        let mut coeffs = self.coeffs.clone();
+        for (&v, c) in &other.coeffs {
+            let next = match coeffs.get(&v) {
+                Some(prev) => prev.add(c)?,
+                None => *c,
+            };
+            if next.is_zero() {
+                coeffs.remove(&v);
+            } else {
+                coeffs.insert(v, next);
+            }
+        }
+        Some(Self {
+            coeffs,
+            constant: self.constant.add(&other.constant)?,
+        })
+    }
+
+    fn scale(&self, k: &Rat) -> Option<Self> {
+        if k.is_zero() {
+            return Some(Self::from_const(Rat::ZERO));
+        }
+        let mut coeffs = BTreeMap::new();
+        for (&v, c) in &self.coeffs {
+            coeffs.insert(v, c.mul(k)?);
+        }
+        Some(Self {
+            coeffs,
+            constant: self.constant.mul(k)?,
+        })
+    }
+
+    fn neg(&self) -> Option<Self> {
+        self.scale(&Rat::from_int(-1))
+    }
+
+    fn sub(&self, other: &Self) -> Option<Self> {
+        self.add(&other.neg()?)
+    }
+}
+
+/// Canonical linear real constraint `sum_i a_i * r_i  (<= | <)  rhs`, scaled by a positive factor
+/// so that the first coefficient has absolute value 1. `strict` selects `<` over `<=`; strictness
+/// is tracked exactly (no epsilon), so negation is `-sum (<  | <=) -rhs` with strictness flipped.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RConstraint {
+    coeffs: BTreeMap<usize, Rat>,
+    rhs: Rat,
+    strict: bool,
+}
+
+#[derive(Debug, Clone)]
+enum NormR {
+    AlwaysTrue,
+    AlwaysFalse,
+    Constraint(RConstraint),
+}
+
+/// Normalizes `sum coeffs  (<= | <)  rhs`. `None` on arithmetic overflow.
+fn normalize_rconstraint(
+    mut coeffs: BTreeMap<usize, Rat>,
+    rhs: Rat,
+    strict: bool,
+) -> Option<NormR> {
+    coeffs.retain(|_, c| !c.is_zero());
+    if rhs.numer() == i128::MIN || coeffs.values().any(|c| c.numer() == i128::MIN) {
+        return None;
+    }
+    let Some(first) = coeffs.values().next().copied() else {
+        let holds = match rhs.signum() {
+            1 => true,
+            0 => !strict,
+            _ => false,
+        };
+        return Some(if holds {
+            NormR::AlwaysTrue
+        } else {
+            NormR::AlwaysFalse
+        });
+    };
+    let scale = Rat::ONE.div(&first.abs()?)?;
+    if scale != Rat::ONE {
+        for c in coeffs.values_mut() {
+            *c = c.mul(&scale)?;
+        }
+    }
+    let rhs = rhs.mul(&scale)?;
+    if rhs.numer() == i128::MIN || coeffs.values().any(|c| c.numer() == i128::MIN) {
+        return None;
+    }
+    Some(NormR::Constraint(RConstraint { coeffs, rhs, strict }))
+}
+
+impl RConstraint {
+    /// Negation: `!(e <= r)  <=>  -e < -r` and `!(e < r)  <=>  -e <= -r`. Cannot overflow:
+    /// `normalize_rconstraint` rejects any numerator equal to `i128::MIN`.
+    fn negated(&self) -> RConstraint {
+        let flip = |r: &Rat| r.neg().expect("numerators are never i128::MIN");
+        RConstraint {
+            coeffs: self.coeffs.iter().map(|(&v, c)| (v, flip(c))).collect(),
+            rhs: flip(&self.rhs),
+            strict: !self.strict,
+        }
+    }
+
+    /// True when every assignment satisfying `self` satisfies `other` (same left-hand side).
+    fn implies_same_lhs(&self, other: &RConstraint) -> bool {
+        if self.coeffs != other.coeffs {
+            return false;
+        }
+        match self.rhs.cmp(&other.rhs) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Equal => self.strict || !other.strict,
+            std::cmp::Ordering::Greater => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Formula {
     True,
     False,
     BoolVar(usize, bool),
     Leq(LeqConstraint),
+    RLeq(RConstraint),
     Not(Box<Formula>),
     And(Vec<Formula>),
     Or(Vec<Formula>),
@@ -862,6 +1090,7 @@ impl Formula {
             Formula::False => Formula::True,
             Formula::BoolVar(v, pol) => Formula::BoolVar(v, !pol),
             Formula::Not(inner) => *inner,
+            Formula::RLeq(c) => Formula::RLeq(c.negated()),
             Formula::Leq(c) => {
                 // !(sum a_i x_i <= rhs)  <=>  sum (-a_i) x_i <= -rhs - 1
                 let mut neg_coeffs = BTreeMap::new();
@@ -935,6 +1164,95 @@ impl Formula {
 enum LoweredTerm {
     Bool(Formula),
     Int(LinExpr),
+    Real(RLin),
+}
+
+/// Views a lowered numeric term as a real expression: `Real` as-is, an `Int` *constant* promoted
+/// (as `z3` coerces numerals). Integer variables are never promoted (needs mixed reasoning).
+fn as_real(t: &LoweredTerm) -> Option<RLin> {
+    match t {
+        LoweredTerm::Real(r) => Some(r.clone()),
+        LoweredTerm::Int(i) if i.coeffs.is_empty() => Some(RLin::from_const(Rat::from_int(i.constant))),
+        _ => None,
+    }
+}
+
+/// `+`, `-` (unary or n-ary) and linear `*` over integer expressions.
+fn int_arith(op: &str, args: Vec<LinExpr>) -> Option<LinExpr> {
+    let mut it = args.into_iter();
+    let first = it.next()?;
+    match op {
+        "+" => {
+            let mut acc = first;
+            for a in it {
+                acc = acc.add(&a)?;
+            }
+            Some(acc)
+        }
+        "-" => {
+            let rest: Vec<LinExpr> = it.collect();
+            if rest.is_empty() {
+                return first.neg();
+            }
+            let mut acc = first;
+            for a in rest {
+                acc = acc.sub(&a)?;
+            }
+            Some(acc)
+        }
+        _ => {
+            let r = it.next()?;
+            if it.next().is_some() {
+                return None;
+            }
+            if first.coeffs.is_empty() {
+                r.scale(first.constant)
+            } else if r.coeffs.is_empty() {
+                first.scale(r.constant)
+            } else {
+                None // nonlinear
+            }
+        }
+    }
+}
+
+/// `+`, `-` (unary or n-ary) and linear `*` over real expressions.
+fn real_arith(op: &str, args: Vec<RLin>) -> Option<RLin> {
+    let mut it = args.into_iter();
+    let first = it.next()?;
+    match op {
+        "+" => {
+            let mut acc = first;
+            for a in it {
+                acc = acc.add(&a)?;
+            }
+            Some(acc)
+        }
+        "-" => {
+            let rest: Vec<RLin> = it.collect();
+            if rest.is_empty() {
+                return first.neg();
+            }
+            let mut acc = first;
+            for a in rest {
+                acc = acc.sub(&a)?;
+            }
+            Some(acc)
+        }
+        _ => {
+            let r = it.next()?;
+            if it.next().is_some() {
+                return None;
+            }
+            if first.coeffs.is_empty() {
+                r.scale(&first.constant)
+            } else if r.coeffs.is_empty() {
+                first.scale(&r.constant)
+            } else {
+                None // nonlinear real multiplication
+            }
+        }
+    }
 }
 
 struct LoweringCtx<'a> {
@@ -950,6 +1268,9 @@ struct LoweringCtx<'a> {
     entity_vars: BTreeMap<String, usize>,
     uf_apps: BTreeMap<String, Vec<(Vec<LinExpr>, LoweredTerm)>>,
     ite_cache: BTreeMap<(Formula, LinExpr, LinExpr), usize>,
+    real_var_ids: BTreeMap<String, usize>,
+    real_var_names: Vec<String>,
+    real_ite_cache: BTreeMap<(Formula, RLin, RLin), usize>,
     abs_cache: BTreeMap<LinExpr, usize>,
     divmod_cache: BTreeMap<(LinExpr, i128), (usize, usize)>,
     side_constraints: Vec<Formula>,
@@ -974,6 +1295,9 @@ impl<'a> LoweringCtx<'a> {
             entity_vars: BTreeMap::new(),
             uf_apps: BTreeMap::new(),
             ite_cache: BTreeMap::new(),
+            real_var_ids: BTreeMap::new(),
+            real_var_names: Vec::new(),
+            real_ite_cache: BTreeMap::new(),
             abs_cache: BTreeMap::new(),
             divmod_cache: BTreeMap::new(),
             side_constraints: Vec::new(),
@@ -1008,6 +1332,39 @@ impl<'a> LoweringCtx<'a> {
     fn fresh_bool_var(&mut self, prefix: &str) -> usize {
         let name = format!("__{}_{}", prefix, self.bool_var_names.len());
         self.get_or_alloc_bool_var(&name)
+    }
+
+    fn get_or_alloc_real_var(&mut self, name: &str) -> usize {
+        if let Some(&id) = self.real_var_ids.get(name) {
+            return id;
+        }
+        let id = self.real_var_names.len();
+        self.real_var_names.push(name.to_string());
+        self.real_var_ids.insert(name.to_string(), id);
+        id
+    }
+
+    fn fresh_real_var(&mut self, prefix: &str) -> usize {
+        let name = format!("__{}_{}", prefix, self.real_var_names.len());
+        self.get_or_alloc_real_var(&name)
+    }
+
+    /// `lhs <= rhs` (or `lhs < rhs` when `strict`) over the reals.
+    fn make_rleq(&self, lhs: &RLin, rhs: &RLin, strict: bool) -> Option<Formula> {
+        let diff = lhs.sub(rhs)?;
+        let bound = diff.constant.neg()?;
+        Some(match normalize_rconstraint(diff.coeffs, bound, strict)? {
+            NormR::AlwaysTrue => Formula::True,
+            NormR::AlwaysFalse => Formula::False,
+            NormR::Constraint(c) => Formula::RLeq(c),
+        })
+    }
+
+    fn make_eq_real(&self, lhs: &RLin, rhs: &RLin) -> Option<Formula> {
+        Some(Formula::and(vec![
+            self.make_rleq(lhs, rhs, false)?,
+            self.make_rleq(rhs, lhs, false)?,
+        ]))
     }
 
     fn make_leq_zero(&self, expr: &LinExpr) -> Option<Formula> {
@@ -1073,6 +1430,9 @@ impl<'a> LoweringCtx<'a> {
                 if let Ok(n) = a.parse::<i64>() {
                     return Some(LoweredTerm::Int(LinExpr::from_const(i128::from(n))));
                 }
+                if Rat::is_decimal_literal(a) {
+                    return Some(LoweredTerm::Real(RLin::from_const(Rat::parse_decimal(a)?)));
+                }
                 if a.starts_with('"') {
                     let next_id = self.string_lit_ids.len() as i128;
                     let id = *self.string_lit_ids.entry(a.clone()).or_insert(next_id);
@@ -1103,6 +1463,10 @@ impl<'a> LoweringCtx<'a> {
                         Some(LoweredTerm::Int(LinExpr::from_var(v)))
                     }
                     SmtSort::Entity => Some(LoweredTerm::Int(self.lower_entity_const(a))),
+                    SmtSort::Real => {
+                        let v = self.get_or_alloc_real_var(a);
+                        Some(LoweredTerm::Real(RLin::from_var(v)))
+                    }
                 }
             }
             SExpr::List(items) => {
@@ -1160,7 +1524,10 @@ impl<'a> LoweringCtx<'a> {
                             (LoweredTerm::Int(le1), LoweredTerm::Int(le2)) => {
                                 self.make_eq_int(&le1, &le2)?
                             }
-                            _ => return None,
+                            (l, r) => {
+                                let (l, r) = (as_real(&l)?, as_real(&r)?);
+                                self.make_eq_real(&l, &r)?
+                            }
                         };
                         let res = if head == "=" {
                             eq_f
@@ -1170,10 +1537,20 @@ impl<'a> LoweringCtx<'a> {
                         Some(LoweredTerm::Bool(res))
                     }
                     "<" | "<=" | ">" | ">=" => {
-                        let LoweredTerm::Int(l) = self.lower_term(&items[1], locals)? else {
-                            return None;
-                        };
-                        let LoweredTerm::Int(r) = self.lower_term(&items[2], locals)? else {
+                        let lt = self.lower_term(&items[1], locals)?;
+                        let rt = self.lower_term(&items[2], locals)?;
+                        if matches!(lt, LoweredTerm::Real(_)) || matches!(rt, LoweredTerm::Real(_)) {
+                            let (l, r) = (as_real(&lt)?, as_real(&rt)?);
+                            let f = match head.as_str() {
+                                "<=" => self.make_rleq(&l, &r, false)?,
+                                "<" => self.make_rleq(&l, &r, true)?,
+                                ">=" => self.make_rleq(&r, &l, false)?,
+                                ">" => self.make_rleq(&r, &l, true)?,
+                                _ => unreachable!(),
+                            };
+                            return Some(LoweredTerm::Bool(f));
+                        }
+                        let (LoweredTerm::Int(l), LoweredTerm::Int(r)) = (lt, rt) else {
                             return None;
                         };
                         let f = match head.as_str() {
@@ -1185,51 +1562,40 @@ impl<'a> LoweringCtx<'a> {
                         };
                         Some(LoweredTerm::Bool(f))
                     }
-                    "+" => {
-                        let mut acc = LinExpr::from_const(0);
+                    "+" | "-" | "*" => {
+                        let mut args = Vec::with_capacity(items.len() - 1);
                         for arg in &items[1..] {
-                            let LoweredTerm::Int(le) = self.lower_term(arg, locals)? else {
-                                return None;
-                            };
-                            acc = acc.add(&le)?;
+                            args.push(self.lower_term(arg, locals)?);
                         }
-                        Some(LoweredTerm::Int(acc))
-                    }
-                    "-" => {
-                        if items.len() == 2 {
-                            let LoweredTerm::Int(le) = self.lower_term(&items[1], locals)? else {
-                                return None;
-                            };
-                            Some(LoweredTerm::Int(le.neg()?))
-                        } else {
-                            let LoweredTerm::Int(mut acc) =
-                                self.lower_term(&items[1], locals)?
-                            else {
-                                return None;
-                            };
-                            for arg in &items[2..] {
-                                let LoweredTerm::Int(le) = self.lower_term(arg, locals)? else {
-                                    return None;
-                                };
-                                acc = acc.sub(&le)?;
+                        if args.iter().any(|t| matches!(t, LoweredTerm::Real(_))) {
+                            let mut reals = Vec::with_capacity(args.len());
+                            for t in &args {
+                                reals.push(as_real(t)?);
                             }
-                            Some(LoweredTerm::Int(acc))
+                            return Some(LoweredTerm::Real(real_arith(head, reals)?));
                         }
+                        let mut ints = Vec::with_capacity(args.len());
+                        for t in args {
+                            let LoweredTerm::Int(le) = t else {
+                                return None;
+                            };
+                            ints.push(le);
+                        }
+                        Some(LoweredTerm::Int(int_arith(head, ints)?))
                     }
-                    "*" => {
-                        let LoweredTerm::Int(l) = self.lower_term(&items[1], locals)? else {
-                            return None;
-                        };
-                        let LoweredTerm::Int(r) = self.lower_term(&items[2], locals)? else {
-                            return None;
-                        };
-                        if l.coeffs.is_empty() {
-                            Some(LoweredTerm::Int(r.scale(l.constant)?))
-                        } else if r.coeffs.is_empty() {
-                            Some(LoweredTerm::Int(l.scale(r.constant)?))
-                        } else {
-                            None
+                    "/" => {
+                        let l = as_real(&self.lower_term(&items[1], locals)?)?;
+                        let r = as_real(&self.lower_term(&items[2], locals)?)?;
+                        if !r.coeffs.is_empty() || r.constant.is_zero() {
+                            return None; // division by a variable or by zero
                         }
+                        Some(LoweredTerm::Real(l.scale(&Rat::ONE.div(&r.constant)?)?))
+                    }
+                    "to_real" => {
+                        // Only constants are promoted; an Int variable would need mixed
+                        // integer/real reasoning, which bil-smt does not do.
+                        let t = self.lower_term(&items[1], locals)?;
+                        Some(LoweredTerm::Real(as_real(&t)?))
                     }
                     "abs" => {
                         let LoweredTerm::Int(e) = self.lower_term(&items[1], locals)? else {
@@ -1319,6 +1685,29 @@ impl<'a> LoweringCtx<'a> {
                                     Formula::implies(Formula::not(cond), eb),
                                 ])))
                             }
+                            (t @ (LoweredTerm::Real(_) | LoweredTerm::Int(_)), e)
+                                if matches!(t, LoweredTerm::Real(_))
+                                    || matches!(e, LoweredTerm::Real(_)) =>
+                            {
+                                let (ti, ei) = (as_real(&t)?, as_real(&e)?);
+                                if ti == ei {
+                                    return Some(LoweredTerm::Real(ti));
+                                }
+                                let key = (cond.clone(), ti.clone(), ei.clone());
+                                if let Some(&v) = self.real_ite_cache.get(&key) {
+                                    return Some(LoweredTerm::Real(RLin::from_var(v)));
+                                }
+                                let v = self.fresh_real_var("ite");
+                                self.real_ite_cache.insert(key, v);
+                                let ve = RLin::from_var(v);
+                                let eq_t = self.make_eq_real(&ve, &ti)?;
+                                let eq_e = self.make_eq_real(&ve, &ei)?;
+                                self.side_constraints
+                                    .push(Formula::implies(cond.clone(), eq_t));
+                                self.side_constraints
+                                    .push(Formula::implies(Formula::not(cond), eq_e));
+                                Some(LoweredTerm::Real(ve))
+                            }
                             (LoweredTerm::Int(ti), LoweredTerm::Int(ei)) => {
                                 if ti == ei {
                                     return Some(LoweredTerm::Int(ti));
@@ -1390,7 +1779,7 @@ impl<'a> LoweringCtx<'a> {
                                 self.side_constraints.push(f_lo);
                                 LoweredTerm::Int(ve)
                             }
-                            SmtSort::Entity => return None,
+                            SmtSort::Entity | SmtSort::Real => return None,
                         };
                         // Add Ackermann congruence axioms against previous applications of `other`
                         // whenever arguments are not provably distinct constants.
@@ -2169,11 +2558,238 @@ fn substitute_var(
     Some(Ok(next))
 }
 
+// ----------------------------------------------------------------------------
+// Exact QF_LRA: rational Fourier-Motzkin elimination with exact strictness tracking
+// ----------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum LraResult {
+    Sat(Vec<Rat>),
+    Unsat,
+    Unknown,
+}
+
+/// One side of an eliminated variable `v`: `coeff * v + rest  (<= | <)  rhs` with `coeff > 0`
+/// (upper bound) or the mirrored lower bound, stored with the positive magnitude of `coeff`.
+type RBound = (Rat, BTreeMap<usize, Rat>, Rat, bool);
+
+struct RElimination {
+    var: usize,
+    lower: Vec<RBound>,
+    upper: Vec<RBound>,
+}
+
+fn sum_rest(rest: &BTreeMap<usize, Rat>, model: &[Rat]) -> Option<Rat> {
+    let mut acc = Rat::ZERO;
+    for (&u, c) in rest {
+        acc = acc.add(&c.mul(model.get(u)?)?)?;
+    }
+    Some(acc)
+}
+
+/// Picks a value inside `(lb, ub)` where each bound is `(value, strict)`; `None` when the
+/// interval is empty (which cannot happen after sound elimination) or on overflow.
+fn pick_real_value(lb: Option<(Rat, bool)>, ub: Option<(Rat, bool)>) -> Option<Rat> {
+    match (lb, ub) {
+        (None, None) => Some(Rat::ZERO),
+        (Some((l, strict)), None) => {
+            if strict {
+                Rat::from_int(l.floor()).add(&Rat::ONE)
+            } else {
+                Some(l)
+            }
+        }
+        (None, Some((u, strict))) => {
+            if strict {
+                Rat::from_int(u.ceil()?).sub(&Rat::ONE)
+            } else {
+                Some(u)
+            }
+        }
+        (Some((l, ls)), Some((u, us))) => {
+            match l.cmp(&u) {
+                std::cmp::Ordering::Greater => return None,
+                std::cmp::Ordering::Equal => return if ls || us { None } else { Some(l) },
+                std::cmp::Ordering::Less => {}
+            }
+            // Prefer an integer in the interval for readable models.
+            let cand = if ls {
+                Rat::from_int(l.floor()).add(&Rat::ONE)?
+            } else {
+                Rat::from_int(l.ceil()?)
+            };
+            let fits = match cand.cmp(&u) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => !us,
+                std::cmp::Ordering::Greater => false,
+            };
+            if fits {
+                Some(cand)
+            } else {
+                l.add(&u)?.div(&Rat::from_int(2))
+            }
+        }
+    }
+}
+
+/// Decides a conjunction of `RConstraint`s over `num_vars` real variables by Fourier-Motzkin
+/// elimination over exact rationals. Strict inequalities are tracked exactly: a combination of a
+/// lower and an upper bound is strict iff either side is strict, and a ground constraint
+/// `0 < rhs` / `0 <= rhs` is checked against the sign of `rhs`. Overflow or a resource limit
+/// yields `Unknown`, never a guess. A returned model is a witness (every eliminated variable is
+/// reconstructed strictly inside its bounds); callers still re-check it against the assertions.
+fn solve_qf_lra(constraints: &[RConstraint], num_vars: usize, steps: &mut usize) -> LraResult {
+    let mut active: BTreeSet<RConstraint> = constraints.iter().cloned().collect();
+    let mut history: Vec<RElimination> = Vec::new();
+
+    loop {
+        *steps += 1;
+        if *steps > MAX_SOLVER_STEPS || active.len() > MAX_INEQUALITIES_PER_STEP {
+            return LraResult::Unknown;
+        }
+        let mut occurrences: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for c in &active {
+            for (&v, a) in &c.coeffs {
+                let e = occurrences.entry(v).or_insert((0, 0));
+                if a.signum() > 0 {
+                    e.0 += 1;
+                } else {
+                    e.1 += 1;
+                }
+            }
+        }
+        let Some((&elim_v, _)) = occurrences
+            .iter()
+            .min_by_key(|(&v, &(p, n))| (p.saturating_mul(n), v))
+        else {
+            break;
+        };
+
+        let mut upper: Vec<RBound> = Vec::new();
+        let mut lower: Vec<RBound> = Vec::new();
+        let mut others: BTreeSet<RConstraint> = BTreeSet::new();
+        for c in &active {
+            match c.coeffs.get(&elim_v) {
+                Some(a) => {
+                    let mut rest = c.coeffs.clone();
+                    rest.remove(&elim_v);
+                    let Some(mag) = a.abs() else {
+                        return LraResult::Unknown;
+                    };
+                    if a.signum() > 0 {
+                        upper.push((mag, rest, c.rhs, c.strict));
+                    } else {
+                        lower.push((mag, rest, c.rhs, c.strict));
+                    }
+                }
+                None => {
+                    others.insert(c.clone());
+                }
+            }
+        }
+
+        // lower:  -a_l v + rest_l (<=|<) rhs_l ;  upper:  a_u v + rest_u (<=|<) rhs_u.
+        // Scale by a_u and a_l and add: a_u rest_l + a_l rest_u (<=|<) a_u rhs_l + a_l rhs_u.
+        for (a_l, rest_l, rhs_l, s_l) in &lower {
+            for (a_u, rest_u, rhs_u, s_u) in &upper {
+                let mut comb: BTreeMap<usize, Rat> = BTreeMap::new();
+                for (&v, c) in rest_l {
+                    let Some(t) = a_u.mul(c) else {
+                        return LraResult::Unknown;
+                    };
+                    comb.insert(v, t);
+                }
+                for (&v, c) in rest_u {
+                    let Some(t) = a_l.mul(c) else {
+                        return LraResult::Unknown;
+                    };
+                    let next = match comb.get(&v) {
+                        Some(prev) => match prev.add(&t) {
+                            Some(x) => x,
+                            None => return LraResult::Unknown,
+                        },
+                        None => t,
+                    };
+                    comb.insert(v, next);
+                }
+                let rhs = match (a_u.mul(rhs_l), a_l.mul(rhs_u)) {
+                    (Some(x), Some(y)) => match x.add(&y) {
+                        Some(r) => r,
+                        None => return LraResult::Unknown,
+                    },
+                    _ => return LraResult::Unknown,
+                };
+                match normalize_rconstraint(comb, rhs, *s_l || *s_u) {
+                    None => return LraResult::Unknown,
+                    Some(NormR::AlwaysTrue) => {}
+                    Some(NormR::AlwaysFalse) => return LraResult::Unsat,
+                    Some(NormR::Constraint(nc)) => {
+                        others.insert(nc);
+                    }
+                }
+            }
+        }
+        history.push(RElimination {
+            var: elim_v,
+            lower,
+            upper,
+        });
+        active = others;
+    }
+
+    // `active` is empty here: every ground constraint was either dropped as true or refuted.
+    let mut model = vec![Rat::ZERO; num_vars];
+    for step in history.iter().rev() {
+        let mut lb: Option<(Rat, bool)> = None;
+        let mut ub: Option<(Rat, bool)> = None;
+        for (a_l, rest_l, rhs_l, strict) in &step.lower {
+            // -a_l v + S (<=|<) rhs  <=>  v (>=|>) (S - rhs) / a_l
+            let Some(s_val) = sum_rest(rest_l, &model) else {
+                return LraResult::Unknown;
+            };
+            let Some(bound) = s_val.sub(rhs_l).and_then(|n| n.div(a_l)) else {
+                return LraResult::Unknown;
+            };
+            lb = match lb {
+                None => Some((bound, *strict)),
+                Some((cur, cur_s)) => match bound.cmp(&cur) {
+                    std::cmp::Ordering::Greater => Some((bound, *strict)),
+                    std::cmp::Ordering::Equal => Some((cur, cur_s || *strict)),
+                    std::cmp::Ordering::Less => Some((cur, cur_s)),
+                },
+            };
+        }
+        for (a_u, rest_u, rhs_u, strict) in &step.upper {
+            // a_u v + S (<=|<) rhs  <=>  v (<=|<) (rhs - S) / a_u
+            let Some(s_val) = sum_rest(rest_u, &model) else {
+                return LraResult::Unknown;
+            };
+            let Some(bound) = rhs_u.sub(&s_val).and_then(|n| n.div(a_u)) else {
+                return LraResult::Unknown;
+            };
+            ub = match ub {
+                None => Some((bound, *strict)),
+                Some((cur, cur_s)) => match bound.cmp(&cur) {
+                    std::cmp::Ordering::Less => Some((bound, *strict)),
+                    std::cmp::Ordering::Equal => Some((cur, cur_s || *strict)),
+                    std::cmp::Ordering::Greater => Some((cur, cur_s)),
+                },
+            };
+        }
+        let Some(val) = pick_real_value(lb, ub) else {
+            return LraResult::Unknown;
+        };
+        model[step.var] = val;
+    }
+    LraResult::Sat(model)
+}
+
 #[derive(Debug, Clone)]
 enum SolveOutcome {
     Sat {
         bool_model: BTreeMap<usize, bool>,
         int_model: Vec<i128>,
+        real_model: Vec<Rat>,
     },
     Unsat,
     Unknown,
@@ -2190,6 +2806,7 @@ fn eval_partial(
     f: &Formula,
     bool_model: &BTreeMap<usize, bool>,
     active_leqs: &BTreeSet<LeqConstraint>,
+    active_rleqs: &BTreeSet<RConstraint>,
 ) -> TruthVal {
     match f {
         Formula::True => TruthVal::True,
@@ -2222,7 +2839,22 @@ fn eval_partial(
             }
             TruthVal::Undef
         }
-        Formula::Not(inner) => match eval_partial(inner, bool_model, active_leqs) {
+        Formula::RLeq(c) => {
+            if active_rleqs.contains(c) {
+                return TruthVal::True;
+            }
+            let neg = c.negated();
+            for act in active_rleqs {
+                if act.implies_same_lhs(c) {
+                    return TruthVal::True;
+                }
+                if act.implies_same_lhs(&neg) {
+                    return TruthVal::False;
+                }
+            }
+            TruthVal::Undef
+        }
+        Formula::Not(inner) => match eval_partial(inner, bool_model, active_leqs, active_rleqs) {
             TruthVal::True => TruthVal::False,
             TruthVal::False => TruthVal::True,
             TruthVal::Undef => TruthVal::Undef,
@@ -2230,7 +2862,7 @@ fn eval_partial(
         Formula::And(items) => {
             let mut all_true = true;
             for it in items {
-                match eval_partial(it, bool_model, active_leqs) {
+                match eval_partial(it, bool_model, active_leqs, active_rleqs) {
                     TruthVal::False => return TruthVal::False,
                     TruthVal::Undef => all_true = false,
                     TruthVal::True => {}
@@ -2245,7 +2877,7 @@ fn eval_partial(
         Formula::Or(items) => {
             let mut all_false = true;
             for it in items {
-                match eval_partial(it, bool_model, active_leqs) {
+                match eval_partial(it, bool_model, active_leqs, active_rleqs) {
                     TruthVal::True => return TruthVal::True,
                     TruthVal::Undef => all_false = false,
                     TruthVal::False => {}
@@ -2264,7 +2896,9 @@ fn dpll_solve(
     goals: Vec<Formula>,
     bool_model: &mut BTreeMap<usize, bool>,
     lia_constraints: &mut Vec<LeqConstraint>,
+    lra_constraints: &mut Vec<RConstraint>,
     num_int_vars: usize,
+    num_real_vars: usize,
     steps: &mut usize,
 ) -> SolveOutcome {
     *steps += 1;
@@ -2275,8 +2909,10 @@ fn dpll_solve(
     let mut pending = goals;
     let mut disjunctions: Vec<Vec<Formula>> = Vec::new();
     let base_lia_len = lia_constraints.len();
+    let base_lra_len = lra_constraints.len();
     let mut assigned_bools: Vec<usize> = Vec::new();
     let mut active_leqs: BTreeSet<LeqConstraint> = lia_constraints.iter().cloned().collect();
+    let mut active_rleqs: BTreeSet<RConstraint> = lra_constraints.iter().cloned().collect();
 
     // Fixed-point unit + theory-atom propagation
     let mut conflict = false;
@@ -2300,14 +2936,33 @@ fn dpll_solve(
                     }
                 }
                 Formula::Leq(c) => {
-                    if eval_partial(&Formula::Leq(c.clone()), bool_model, &active_leqs)
-                        == TruthVal::False
+                    if eval_partial(
+                        &Formula::Leq(c.clone()),
+                        bool_model,
+                        &active_leqs,
+                        &active_rleqs,
+                    ) == TruthVal::False
                     {
                         conflict = true;
                         break;
                     }
                     if active_leqs.insert(c.clone()) {
                         lia_constraints.push(c);
+                    }
+                }
+                Formula::RLeq(c) => {
+                    if eval_partial(
+                        &Formula::RLeq(c.clone()),
+                        bool_model,
+                        &active_leqs,
+                        &active_rleqs,
+                    ) == TruthVal::False
+                    {
+                        conflict = true;
+                        break;
+                    }
+                    if active_rleqs.insert(c.clone()) {
+                        lra_constraints.push(c);
                     }
                 }
                 Formula::Not(inner) => {
@@ -2334,7 +2989,7 @@ fn dpll_solve(
             let mut simplified = Vec::new();
             let mut satisfied = false;
             for lit in disj {
-                match eval_partial(&lit, bool_model, &active_leqs) {
+                match eval_partial(&lit, bool_model, &active_leqs, &active_rleqs) {
                     TruthVal::True => {
                         satisfied = true;
                         break;
@@ -2369,42 +3024,53 @@ fn dpll_solve(
 
     if conflict {
         lia_constraints.truncate(base_lia_len);
+        lra_constraints.truncate(base_lra_len);
         for v in assigned_bools {
             bool_model.remove(&v);
         }
         return SolveOutcome::Unsat;
     }
 
-    // Eager DPLL(T) theory check: if new LIA constraints were added at this level (or at a leaf),
-    // check LIA feasibility now so infeasible branches are pruned immediately.
-    if disjunctions.is_empty() || lia_constraints.len() > base_lia_len {
-        match solve_qf_lia(lia_constraints, num_int_vars, steps) {
-            LiaResult::Unsat => {
+    // Eager DPLL(T) theory check: if new theory constraints were added at this level (or at a
+    // leaf), check LIA and LRA feasibility now so infeasible branches are pruned immediately.
+    // The two theories share no variables, so the conjunction is satisfiable iff both parts are.
+    if disjunctions.is_empty()
+        || lia_constraints.len() > base_lia_len
+        || lra_constraints.len() > base_lra_len
+    {
+        let lia = solve_qf_lia(lia_constraints, num_int_vars, steps);
+        let lra = if matches!(lia, LiaResult::Unsat) {
+            LraResult::Unknown // not needed: already refuted
+        } else {
+            solve_qf_lra(lra_constraints, num_real_vars, steps)
+        };
+        let refuted = matches!(lia, LiaResult::Unsat) || matches!(lra, LraResult::Unsat);
+        let inconclusive = matches!(lia, LiaResult::Unknown) || matches!(lra, LraResult::Unknown);
+        if refuted || inconclusive {
+            lia_constraints.truncate(base_lia_len);
+            lra_constraints.truncate(base_lra_len);
+            for v in assigned_bools {
+                bool_model.remove(&v);
+            }
+            return if refuted {
+                SolveOutcome::Unsat
+            } else {
+                SolveOutcome::Unknown
+            };
+        }
+        if let (LiaResult::Sat(int_model), LraResult::Sat(real_model)) = (lia, lra) {
+            if disjunctions.is_empty() {
+                let sat_bool_model = bool_model.clone();
                 lia_constraints.truncate(base_lia_len);
+                lra_constraints.truncate(base_lra_len);
                 for v in assigned_bools {
                     bool_model.remove(&v);
                 }
-                return SolveOutcome::Unsat;
-            }
-            LiaResult::Unknown => {
-                lia_constraints.truncate(base_lia_len);
-                for v in assigned_bools {
-                    bool_model.remove(&v);
-                }
-                return SolveOutcome::Unknown;
-            }
-            LiaResult::Sat(int_model) => {
-                if disjunctions.is_empty() {
-                    let sat_bool_model = bool_model.clone();
-                    lia_constraints.truncate(base_lia_len);
-                    for v in assigned_bools {
-                        bool_model.remove(&v);
-                    }
-                    return SolveOutcome::Sat {
-                        bool_model: sat_bool_model,
-                        int_model,
-                    };
-                }
+                return SolveOutcome::Sat {
+                    bool_model: sat_bool_model,
+                    int_model,
+                    real_model,
+                };
             }
         }
     }
@@ -2426,18 +3092,29 @@ fn dpll_solve(
             .map(Formula::Or)
             .collect();
         next_goals.push(branch);
-        match dpll_solve(next_goals, bool_model, lia_constraints, num_int_vars, steps) {
+        match dpll_solve(
+            next_goals,
+            bool_model,
+            lia_constraints,
+            lra_constraints,
+            num_int_vars,
+            num_real_vars,
+            steps,
+        ) {
             SolveOutcome::Sat {
                 bool_model: bm,
                 int_model: im,
+                real_model: rm,
             } => {
                 lia_constraints.truncate(base_lia_len);
+                lra_constraints.truncate(base_lra_len);
                 for v in assigned_bools {
                     bool_model.remove(&v);
                 }
                 return SolveOutcome::Sat {
                     bool_model: bm,
                     int_model: im,
+                    real_model: rm,
                 };
             }
             SolveOutcome::Unknown => {
@@ -2448,6 +3125,7 @@ fn dpll_solve(
     }
 
     lia_constraints.truncate(base_lia_len);
+    lra_constraints.truncate(base_lra_len);
     for v in assigned_bools {
         bool_model.remove(&v);
     }
@@ -2465,6 +3143,7 @@ fn negate_nnf(f: Formula) -> Formula {
         Formula::BoolVar(v, pol) => Formula::BoolVar(v, !pol),
         Formula::Not(inner) => *inner,
         Formula::Leq(c) => Formula::not(Formula::Leq(c)),
+        Formula::RLeq(c) => Formula::not(Formula::RLeq(c)),
         Formula::And(items) => Formula::Or(items.into_iter().map(negate_nnf).collect()),
         Formula::Or(items) => Formula::And(items.into_iter().map(negate_nnf).collect()),
     }
@@ -2474,6 +3153,7 @@ fn eval_formula_under_model(
     f: &Formula,
     bool_model: &BTreeMap<usize, bool>,
     int_model: &[i128],
+    real_model: &[Rat],
 ) -> Option<bool> {
     match f {
         Formula::True => Some(true),
@@ -2490,10 +3170,23 @@ fn eval_formula_under_model(
             }
             Some(sum <= c.rhs)
         }
-        Formula::Not(inner) => Some(!eval_formula_under_model(inner, bool_model, int_model)?),
+        Formula::RLeq(c) => {
+            let mut sum = Rat::ZERO;
+            for (&v, a) in &c.coeffs {
+                sum = sum.add(&a.mul(real_model.get(v)?)?)?;
+            }
+            Some(match sum.checked_cmp(&c.rhs)? {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => !c.strict,
+                std::cmp::Ordering::Greater => false,
+            })
+        }
+        Formula::Not(inner) => Some(!eval_formula_under_model(
+            inner, bool_model, int_model, real_model,
+        )?),
         Formula::And(items) => {
             for it in items {
-                if !eval_formula_under_model(it, bool_model, int_model)? {
+                if !eval_formula_under_model(it, bool_model, int_model, real_model)? {
                     return Some(false);
                 }
             }
@@ -2501,7 +3194,7 @@ fn eval_formula_under_model(
         }
         Formula::Or(items) => {
             for it in items {
-                if eval_formula_under_model(it, bool_model, int_model)? {
+                if eval_formula_under_model(it, bool_model, int_model, real_model)? {
                     return Some(true);
                 }
             }
@@ -2537,6 +3230,9 @@ fn solve_scope(scope: &Scope) -> CheckSatOutcome {
             SmtSort::Bool => {
                 ctx.get_or_alloc_bool_var(name);
             }
+            SmtSort::Real => {
+                ctx.get_or_alloc_real_var(name);
+            }
             _ => {}
         }
     }
@@ -2552,14 +3248,18 @@ fn solve_scope(scope: &Scope) -> CheckSatOutcome {
 
     let mut bool_model = BTreeMap::new();
     let mut lia_constraints = Vec::new();
+    let mut lra_constraints = Vec::new();
     let mut steps = 0usize;
     let num_int_vars = ctx.int_var_names.len();
+    let num_real_vars = ctx.real_var_names.len();
 
     match dpll_solve(
         formulas.clone(),
         &mut bool_model,
         &mut lia_constraints,
+        &mut lra_constraints,
         num_int_vars,
+        num_real_vars,
         &mut steps,
     ) {
         SolveOutcome::Unsat => CheckSatOutcome::Unsat,
@@ -2567,11 +3267,12 @@ fn solve_scope(scope: &Scope) -> CheckSatOutcome {
         SolveOutcome::Sat {
             bool_model,
             int_model,
+            real_model,
         } => {
             // Soundness guard: independently verify that the candidate model satisfies every
             // lowered assertion and side constraint before reporting `sat`.
             for f in &formulas {
-                if eval_formula_under_model(f, &bool_model, &int_model) != Some(true) {
+                if eval_formula_under_model(f, &bool_model, &int_model, &real_model) != Some(true) {
                     return CheckSatOutcome::Unknown;
                 }
             }
@@ -2596,6 +3297,18 @@ fn solve_scope(scope: &Scope) -> CheckSatOutcome {
                         let v = ctx.bool_var_ids.get(name).copied().unwrap_or(0);
                         let val = bool_model.get(&v).copied().unwrap_or(false);
                         model_lines.push(format!("  (define-fun {} () Bool {})", name, val));
+                    }
+                    SmtSort::Real => {
+                        let val = ctx
+                            .real_var_ids
+                            .get(name)
+                            .and_then(|&v| real_model.get(v).copied())
+                            .unwrap_or(Rat::ZERO);
+                        model_lines.push(format!(
+                            "  (define-fun {} () Real {})",
+                            name,
+                            val.to_smt()
+                        ));
                     }
                     _ => {}
                 }
@@ -3100,13 +3813,360 @@ mod tests {
         }
     }
 
+    /// Decides `script` with bil-smt, asserts `expected`, and cross-checks z3 (proof-checked) when
+    /// z3 is installed. Returns bil-smt's stdout (verdict line plus any model).
+    fn check_lra(script: &str, expected: Verdict) -> String {
+        let bil = run_bil_smt(script);
+        assert_eq!(bil.verdict, expected, "bil-smt verdict for:\n{}\n{:?}", script, bil);
+        if find_solver_binary("z3").is_some() && expected != Verdict::Unknown {
+            // `(get-model)` after `unsat` is a z3 error.
+            let z3_script = if expected == Verdict::Inconsistent {
+                script.replace("(get-model)\n", "")
+            } else {
+                script.to_string()
+            };
+            let z3 = run_smt_prover(Prover::Z3, &z3_script);
+            assert_eq!(
+                z3.verdict, expected,
+                "z3 (with proof check) disagreed on:\n{}\n{}",
+                script, z3.detail
+            );
+        }
+        bil.stdout
+    }
+
+    fn real_script(decls: &str, asserts: &[&str]) -> String {
+        let mut out = String::from("(set-logic ALL)\n");
+        out.push_str(decls);
+        for a in asserts {
+            out.push_str(&format!("(assert {})\n", a));
+        }
+        out.push_str("(check-sat)\n(get-model)\n");
+        out
+    }
+
+    #[test]
+    fn qf_lra_decides_reals_and_matches_z3() {
+        let xy = "(declare-const x Real)\n(declare-const y Real)\n";
+        let x = "(declare-const x Real)\n";
+        let xyz = "(declare-const x Real)\n(declare-const y Real)\n(declare-const z Real)\n";
+        let unsat = Verdict::Inconsistent;
+        let sat = Verdict::Consistent;
+        let cases: Vec<(String, Verdict)> = vec![
+            // strict inequality chains
+            (real_script(xy, &["(< x y)", "(< y x)"]), unsat),
+            (real_script(xy, &["(<= x y)", "(<= y x)"]), sat),
+            (real_script(xy, &["(<= x y)", "(< y x)"]), unsat),
+            (real_script(x, &["(< 0.0 x)", "(< x 1.0)"]), sat),
+            (real_script(x, &["(> x 0.0)", "(< x 1.0)", "(> (* 2.0 x) 2.0)"]), unsat),
+            (real_script(xyz, &["(< x y)", "(< y z)", "(<= z x)"]), unsat),
+            (real_script(xyz, &["(<= x y)", "(<= y z)", "(<= z x)"]), sat),
+            (real_script(xyz, &["(<= x y)", "(<= y z)", "(<= z x)", "(< x y)"]), unsat),
+            // tight non-strict bound and disequality
+            (real_script(x, &["(>= x 1.0)", "(<= x 1.0)", "(distinct x 1.0)"]), unsat),
+            (real_script(x, &["(>= x 1.0)", "(<= x 1.0)"]), sat),
+            (real_script(x, &["(> x 0.0)", "(< x 0.000001)"]), sat),
+            // Int and Real differ: 2x = 1
+            (real_script(x, &["(= (* 2.0 x) 1.0)"]), sat),
+            (
+                "(set-logic ALL)\n(declare-const x Int)\n(assert (= (* 2 x) 1))\n(check-sat)\n".to_string(),
+                unsat,
+            ),
+            // the Int "Omega dark shadow" case is satisfiable over the reals
+            (
+                real_script(
+                    xy,
+                    &[
+                        "(<= 27.0 (+ (* 11.0 x) (* 13.0 y)))",
+                        "(<= (+ (* 11.0 x) (* 13.0 y)) 45.0)",
+                        "(<= (- 10.0) (- (* 7.0 x) (* 9.0 y)))",
+                        "(<= (- (* 7.0 x) (* 9.0 y)) 4.0)",
+                    ],
+                ),
+                sat,
+            ),
+            (
+                "(set-logic ALL)\n(declare-const x Int)\n(declare-const y Int)\n(assert (<= 27 (+ (* 11 x) (* 13 y))))\n(assert (<= (+ (* 11 x) (* 13 y)) 45))\n(assert (<= (- 10) (- (* 7 x) (* 9 y))))\n(assert (<= (- (* 7 x) (* 9 y)) 4))\n(check-sat)\n".to_string(),
+                unsat,
+            ),
+            // equalities, constant division, rational constants, negative literals
+            (real_script(xy, &["(= (+ x y) 3.0)", "(<= x 1.0)", "(<= y (/ 1.0 2.0))"]), unsat),
+            (real_script(xy, &["(= (+ x y) 3.0)", "(<= x 1.0)", "(<= y 2.5)"]), sat),
+            (real_script(x, &["(= (/ x 2.0) (/ 3.0 2.0))"]), sat),
+            (real_script(x, &["(= (/ x 3) 1.0)", "(< x 3.0)"]), unsat),
+            (real_script(x, &["(< x (- 1.5))", "(> x (- 2.0))"]), sat),
+            (real_script(x, &["(< (- x) (- 1.5))", "(< x 1.5)"]), unsat),
+            // Int numerals are promoted in Real context
+            (real_script(x, &["(> x 3)", "(< x 4)"]), sat),
+            (real_script(x, &["(> x 3)", "(< x 3)"]), unsat),
+            // ite and boolean structure
+            (real_script(xy, &["(> (ite (< x y) x y) 5.0)", "(< x 5.0)", "(< y 5.0)"]), unsat),
+            (real_script(xy, &["(= (ite (< x y) x y) 2.0)", "(> x 3.0)", "(< y 3.5)"]), sat),
+            (real_script(x, &["(or (< x 0.0) (> x 2.0))", "(>= x 1.0)", "(<= x 1.5)"]), unsat),
+            (real_script(x, &["(or (< x 0.0) (> x 2.0))", "(>= x 1.0)"]), sat),
+            (real_script(x, &["(=> (> x 0.0) (> x 1.0))", "(> x 0.5)", "(< x 1.0)"]), unsat),
+            (
+                real_script(x, &["(let ((a (+ x 1.0))) (and (< a 2.0) (> a 2.0)))"]),
+                unsat,
+            ),
+            // Bool equality over Real comparisons
+            (real_script(x, &["(= (< x 0.0) (> x 1.0))", "(< x 0.5)", "(> x 0.25)"]), sat),
+            // independent Int and Real constants in one script
+            (
+                real_script(
+                    "(declare-const n Int)\n(declare-const x Real)\n",
+                    &["(> n 0)", "(< x 1.0)", "(> x 0.5)"],
+                ),
+                sat,
+            ),
+            (
+                real_script(
+                    "(declare-const n Int)\n(declare-const x Real)\n",
+                    &["(= (* 2 n) 1)", "(< x 1.0)"],
+                ),
+                unsat,
+            ),
+            (
+                real_script(
+                    "(declare-const n Int)\n(declare-const x Real)\n",
+                    &["(> n 0)", "(< x 1.0)", "(> x 1.0)"],
+                ),
+                unsat,
+            ),
+        ];
+        for (script, expected) in &cases {
+            check_lra(script, *expected);
+        }
+    }
+
+    #[test]
+    fn qf_lra_models_are_rechecked_and_printed_like_z3() {
+        // Unique strictly-between and rational-only solutions.
+        let scripts = [
+            real_script(
+                "(declare-const x Real)\n(declare-const y Real)\n",
+                &["(= (* 2.0 x) 1.0)", "(= (+ x y) (/ 1.0 3.0))"],
+            ),
+            real_script(
+                "(declare-const x Real)\n(declare-const y Real)\n(declare-const b Bool)\n",
+                &["(< (- 1.0) x)", "(< x y)", "(< y 0.0)", "b"],
+            ),
+            real_script(
+                "(declare-const x Real)\n(declare-const y Real)\n",
+                &["(= (+ (* 3.0 x) (* 7.0 y)) 1.0)", "(> x 100.0)"],
+            ),
+        ];
+        for script in &scripts {
+            let out = check_lra(script, Verdict::Consistent);
+            let forms = parse_sexprs(&out.replacen("sat\n", "", 1)).expect("model parses");
+            let mut pins = String::new();
+            let mut saw_real = false;
+            for form in &forms {
+                let SExpr::List(defs) = form else { continue };
+                for d in defs {
+                    let SExpr::List(parts) = d else { continue };
+                    if let [_, SExpr::Atom(name), _, SExpr::Atom(sort), val] = parts.as_slice() {
+                        if sort == "Real" {
+                            saw_real = true;
+                            pins.push_str(&format!("(assert (= {} {}))\n", name, render_sexpr(val)));
+                        } else if sort == "Bool" {
+                            pins.push_str(&format!("(assert (= {} {}))\n", name, render_sexpr(val)));
+                        }
+                    }
+                }
+            }
+            assert!(saw_real, "model has Real values: {}", out);
+            // Re-assert the printed model against the original constraints: must stay sat in both
+            // bil-smt and z3 (so the printed rational syntax is valid and correct).
+            let pinned = script.replace("(check-sat)", &format!("{}(check-sat)", pins));
+            check_lra(&pinned, Verdict::Consistent);
+        }
+
+        // Exact rendering and parse-back through the smt.rs model parser.
+        let one_half = real_script("(declare-const x Real)\n", &["(= (* 2.0 x) 1.0)"]);
+        let res = run_bil_smt(&one_half);
+        assert!(res.stdout.contains("(define-fun x () Real (/ 1.0 2.0))"), "{}", res.stdout);
+        assert_eq!(parse_smt_model(&res.stdout).as_deref(), Some("{ x = 1.0/2.0 }"));
+        let neg = real_script("(declare-const x Real)\n", &["(= (* 4.0 x) (- 6.0))"]);
+        let res = run_bil_smt(&neg);
+        assert!(res.stdout.contains("(define-fun x () Real (- (/ 3.0 2.0)))"), "{}", res.stdout);
+        let neg_int = real_script("(declare-const x Real)\n", &["(= x (- 1.0))"]);
+        assert!(run_bil_smt(&neg_int).stdout.contains("(define-fun x () Real (- 1.0))"));
+    }
+
+    #[test]
+    fn qf_lra_returns_unknown_never_a_guess_when_out_of_reach() {
+        let x = "(declare-const x Real)\n";
+        let xy = "(declare-const x Real)\n(declare-const y Real)\n";
+        let unknowns = [
+            // nonlinear real multiplication and division by a variable / zero
+            real_script(xy, &["(= (* x y) 1.0)"]),
+            real_script(xy, &["(= (/ x y) 1.0)"]),
+            real_script(x, &["(= (/ x 0.0) 1.0)"]),
+            // to_real of an Int variable (mixed integrality)
+            real_script("(declare-const n Int)\n(declare-const x Real)\n", &["(< (to_real n) x)"]),
+            // literals / intermediate values that overflow exact i128 rationals
+            real_script(x, &["(< x 0.000000000000000000000000000000000000000001)"]),
+            real_script(
+                "(declare-const a Real)\n(declare-const b Real)\n(declare-const c Real)\n(declare-const d Real)\n(declare-const e Real)\n",
+                &[
+                    "(< b (* 10000000000000000000.0 a))",
+                    "(< c (* 10000000000000000000.0 b))",
+                    "(< d (* 10000000000000000000.0 c))",
+                    "(< e (* 10000000000000000000.0 d))",
+                    "(> e 1.0)",
+                    "(< a 0.00000000000000000001)",
+                ],
+            ),
+        ];
+        for script in &unknowns {
+            let res = run_bil_smt(script);
+            assert_eq!(res.verdict, Verdict::Unknown, "must be unknown:\n{}\n{:?}", script, res);
+            assert!(!res.stdout.contains("sat\n") || res.stdout.starts_with("unknown"));
+        }
+        // to_real of a constant is fine, as is an Int constant in Real context.
+        check_lra(&real_script(x, &["(> x (to_real 2))", "(< x 3)"]), Verdict::Consistent);
+    }
+
+    /// Deterministic differential fuzz: random small LRA scripts must get the same verdict from
+    /// bil-smt and (proof-checked) z3; bil-smt may say `unknown` but must never disagree.
+    #[test]
+    fn qf_lra_random_scripts_agree_with_z3() {
+        let has_z3 = find_solver_binary("z3").is_some();
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move |n: u64| -> u64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let vars = ["x", "y", "z"];
+        let mut decided = 0usize;
+        let rounds: usize = std::env::var("BIL_LRA_FUZZ_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120);
+        let mut unsat_count = 0usize;
+        for _ in 0..rounds {
+            let gen_term = |next: &mut dyn FnMut(u64) -> u64| -> String {
+                let nterms = 1 + next(3) as usize;
+                let mut parts = Vec::new();
+                for _ in 0..nterms {
+                    let v = vars[next(3) as usize];
+                    let c = next(7) as i64 - 3;
+                    if c == 0 {
+                        parts.push(v.to_string());
+                    } else if c < 0 {
+                        parts.push(format!("(* (- {}.0) {})", -c, v));
+                    } else {
+                        parts.push(format!("(* {}.0 {})", c, v));
+                    }
+                }
+                if parts.len() == 1 {
+                    parts.remove(0)
+                } else {
+                    format!("(+ {})", parts.join(" "))
+                }
+            };
+            let gen_const = |next: &mut dyn FnMut(u64) -> u64| -> String {
+                let n = next(9) as i64 - 4;
+                match next(3) {
+                    0 if n < 0 => format!("(- {}.0)", -n),
+                    0 => format!("{}.0", n),
+                    1 => format!("(/ {}.0 2.0)", n.abs()),
+                    _ => format!("{}.5", n.abs()),
+                }
+            };
+            let gen_atom = |next: &mut dyn FnMut(u64) -> u64| -> String {
+                let op = ["<", "<=", ">", ">=", "=", "distinct"][next(6) as usize];
+                let l = gen_term(next);
+                let r = if next(2) == 0 { gen_const(next) } else { gen_term(next) };
+                format!("({} {} {})", op, l, r)
+            };
+            let nasserts = 3 + next(5) as usize;
+            let mut asserts = Vec::new();
+            for _ in 0..nasserts {
+                let a = match next(5) {
+                    0 => format!("(or {} {})", gen_atom(&mut next), gen_atom(&mut next)),
+                    1 => format!("(not {})", gen_atom(&mut next)),
+                    2 => format!(
+                        "(=> {} {})",
+                        gen_atom(&mut next),
+                        gen_atom(&mut next)
+                    ),
+                    _ => gen_atom(&mut next),
+                };
+                asserts.push(a);
+            }
+            let script = real_script(
+                "(declare-const x Real)\n(declare-const y Real)\n(declare-const z Real)\n",
+                &asserts.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            let bil = run_bil_smt(&script);
+            if bil.verdict == Verdict::Unknown {
+                continue;
+            }
+            decided += 1;
+            unsat_count += usize::from(bil.verdict == Verdict::Inconsistent);
+            if bil.verdict == Verdict::Consistent {
+                // pin the printed model and re-run both solvers on it
+                let forms = parse_sexprs(&bil.stdout.replacen("sat\n", "", 1)).unwrap();
+                let mut pins = String::new();
+                for form in &forms {
+                    let SExpr::List(defs) = form else { continue };
+                    for d in defs {
+                        if let SExpr::List(parts) = d {
+                            if let [_, SExpr::Atom(name), _, _, val] = parts.as_slice() {
+                                pins.push_str(&format!("(assert (= {} {}))\n", name, render_sexpr(val)));
+                            }
+                        }
+                    }
+                }
+                let pinned = script.replace("(check-sat)", &format!("{}(check-sat)", pins));
+                assert_eq!(run_bil_smt(&pinned).verdict, Verdict::Consistent, "{}", pinned);
+                if has_z3 {
+                    assert_eq!(
+                        run_smt_prover(Prover::Z3, &pinned).verdict,
+                        Verdict::Consistent,
+                        "printed model is not a model:\n{}",
+                        pinned
+                    );
+                }
+            }
+            if has_z3 {
+                let z3_script = script.replace("(get-model)\n", "");
+                let z3 = run_smt_prover(Prover::Z3, &z3_script);
+                assert_eq!(
+                    bil.verdict, z3.verdict,
+                    "bil-smt vs z3 ({}) on:\n{}",
+                    z3.detail, script
+                );
+            }
+        }
+        eprintln!("lra fuzz: {} rounds, {} decided, {} unsat", rounds, decided, unsat_count);
+        assert!(
+            decided * 100 >= rounds * 80 && unsat_count > 0,
+            "bil-smt decided only {} of {} random LRA scripts ({} unsat)",
+            decided,
+            rounds,
+            unsat_count
+        );
+    }
+
     #[test]
     fn out_of_fragment_scripts_are_rejected_and_return_unknown() {
         let cases = [
             // Malformed S-expression
             "(set-logic ALL\n(check-sat)",
-            // Unsupported sort Real
-            "(set-logic ALL)\n(declare-const x Real)\n(assert (> x 0.0))\n(check-sat)",
+            // Real is supported (QF_LRA), but `to_int` / `is_int` are not
+            "(set-logic ALL)\n(declare-const x Real)\n(assert (= (to_int x) 1))\n(check-sat)",
+            "(set-logic ALL)\n(declare-const x Real)\n(assert (is_int x))\n(check-sat)",
+            // Uninterpreted function with a Real result
+            "(set-logic ALL)\n(declare-sort Entity 0)\n(declare-fun r (Entity) Real)\n(check-sat)",
+            // Int variable mixed with a Real operand needs mixed integrality reasoning
+            "(set-logic ALL)\n(declare-const n Int)\n(declare-const x Real)\n(assert (< n x))\n(check-sat)",
+            // Real literal that does not fit exact i128 rationals
+            "(set-logic ALL)\n(declare-const x Real)\n(assert (< x 0.00000000000000000000000000000000000000000001))\n(check-sat)",
             // Existential quantifier
             "(set-logic ALL)\n(declare-sort Entity 0)\n(declare-fun p (Entity) Bool)\n(assert (exists ((x Entity)) (p x)))\n(check-sat)",
             // Universal quantifier over Int (e.g. recursive function unfolding or range quantifier)
