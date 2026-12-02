@@ -211,7 +211,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             let path = &args[2];
             let mut out_bin = PathBuf::from(path).with_extension("");
-            if out_bin == PathBuf::from(path) {
+            if out_bin.as_path() == std::path::Path::new(path) {
                 out_bin = PathBuf::from(format!("{}.out", path));
             }
             let mut i = 3;
