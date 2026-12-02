@@ -493,7 +493,7 @@ impl BytecodeVm {
                     let start = stack.len().saturating_sub(fields.len());
                     let vals: Vec<Value> = stack.drain(start..).collect();
                     let mut map = BTreeMap::new();
-                    for (k, v) in fields.iter().zip(vals.into_iter()) {
+                    for (k, v) in fields.iter().zip(vals) {
                         map.insert(k.clone(), v);
                     }
                     let inst = Value::ConceptInstance {
@@ -512,7 +512,7 @@ impl BytecodeVm {
                         fields: mut map,
                     } = base
                     {
-                        for (k, v) in fields.iter().zip(vals.into_iter()) {
+                        for (k, v) in fields.iter().zip(vals) {
                             map.insert(k.clone(), v);
                         }
                         let inst = Value::ConceptInstance {
@@ -726,7 +726,7 @@ impl BytecodeVm {
             .cloned()
             .ok_or_else(|| format!("VM unknown function '{}'", func))?;
         let mut fn_env = BTreeMap::new();
-        for (p, val) in cfn.params.iter().zip(args.into_iter()) {
+        for (p, val) in cfn.params.iter().zip(args) {
             fn_env.insert(p.clone(), val);
         }
         self.call_depth += 1;

@@ -83,6 +83,20 @@ fn verify_exit_code_on_every_example() {
         let file = path.to_str().unwrap();
         let name = path.file_name().unwrap().to_str().unwrap();
         let strict = bil(&["verify", file]);
+        if name == "rational.bil" {
+            // Real-sorted VCs: z3 refutes them, but whether the proof certificate checker
+            // accepts nonlinear Real proofs is solver/build dependent, so strict mode may
+            // report them as bounded (1). Nothing may be refuted or error out otherwise.
+            assert!(
+                matches!(strict.status.code(), Some(0) | Some(1)),
+                "{}:\n{}",
+                name,
+                stdout(&strict)
+            );
+            let lenient = bil(&["verify", file, "--allow-bounded"]);
+            assert_eq!(lenient.status.code(), Some(0), "{}:\n{}", name, stdout(&lenient));
+            continue;
+        }
         let expected = if bounded_only.contains(&name) { 1 } else { 0 };
         assert_eq!(
             strict.status.code(),
@@ -563,4 +577,36 @@ fn fake_rustc(dir: &Path, marker: &Path) -> PathBuf {
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
+}
+
+#[test]
+fn rational_example_checks_runs_and_is_rejected_by_emit_verus() {
+    let file = "examples/rational.bil";
+    let check = bil(&["check", file]);
+    assert_eq!(check.status.code(), Some(0), "{}", stdout(&check));
+
+    let run = bil(&["run", file]);
+    assert_eq!(run.status.code(), Some(0), "{}", stdout(&run));
+    let out = stdout(&run);
+    assert!(out.contains("sum = 5/6"), "{out}");
+    assert!(out.contains("tax = 41979/20000"), "{out}");
+
+    let vm = bil(&["vm", file]);
+    assert_eq!(vm.status.code(), Some(0), "{}", stdout(&vm));
+    assert!(stdout(&vm).contains("quot = 3/2"));
+
+    let verus = bil(&["emit-verus", file]);
+    assert_ne!(verus.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&verus.stderr);
+    assert!(err.contains("`Rat`") && err.contains("unsound"), "{err}");
+}
+
+#[test]
+fn rational_overflow_and_division_by_zero_exit_nonzero() {
+    let dir = scratch_dir("rat-errors");
+    let src = write_source(&dir, "let z = rat(1, 2) / rat(0, 1)\n");
+    let out = bil(&["run", src.to_str().unwrap()]);
+    assert_ne!(out.status.code(), Some(0));
+    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("Rational division by zero"), "{text}");
 }

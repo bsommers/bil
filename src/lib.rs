@@ -13,6 +13,8 @@ pub mod model_check;
 pub mod ontology;
 pub mod parser;
 pub mod proof_check;
+pub mod rat;
+pub mod rational;
 pub mod semantics;
 pub mod smt;
 pub mod symbol;

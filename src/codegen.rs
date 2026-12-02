@@ -84,6 +84,7 @@ pub fn emit_native_rust_aot(lir: &LirProgram, hir: &HirProgram) -> String {
     }
 
     // 2. Emit standalone Ghost-Erased LIR runtime value & evaluator from syntax-checked `runtime_prelude.rs`
+    out.push_str(include_str!("rat.rs"));
     out.push_str(include_str!("runtime_prelude.rs"));
     out.push('\n');
 
@@ -159,15 +160,27 @@ pub fn emit_native_rust_aot(lir: &LirProgram, hir: &HirProgram) -> String {
     );
     let _ = writeln!(
         out,
-        "        \"min\" => match (&args[0], &args[1]) {{ (BilVal::Int(a), BilVal::Int(b)) => BilVal::Int(*a.min(b)), _ => panic!(\"min\") }},"
+        "        \"min\" => match (&args[0], &args[1]) {{ (BilVal::Int(a), BilVal::Int(b)) => BilVal::Int(*a.min(b)), (BilVal::Rat(a), BilVal::Rat(b)) => BilVal::Rat(if a.compare(*b).is_le() {{ *a }} else {{ *b }}), _ => panic!(\"min\") }},"
     );
     let _ = writeln!(
         out,
-        "        \"max\" => match (&args[0], &args[1]) {{ (BilVal::Int(a), BilVal::Int(b)) => BilVal::Int(*a.max(b)), _ => panic!(\"max\") }},"
+        "        \"max\" => match (&args[0], &args[1]) {{ (BilVal::Int(a), BilVal::Int(b)) => BilVal::Int(*a.max(b)), (BilVal::Rat(a), BilVal::Rat(b)) => BilVal::Rat(if a.compare(*b).is_ge() {{ *a }} else {{ *b }}), _ => panic!(\"max\") }},"
     );
     let _ = writeln!(
         out,
-        "        \"abs\" => match &args[0] {{ BilVal::Int(a) => BilVal::Int(a.checked_abs().expect(\"Integer abs overflow\")), _ => panic!(\"abs\") }},"
+        "        \"abs\" => match &args[0] {{ BilVal::Int(a) => BilVal::Int(a.checked_abs().expect(\"Integer abs overflow\")), BilVal::Rat(a) => BilVal::Rat(a.checked_abs().unwrap_or_else(|e| panic!(\"{{}}\", e))), _ => panic!(\"abs\") }},"
+    );
+    let _ = writeln!(
+        out,
+        "        \"rat\" => match (&args[0], &args[1]) {{ (BilVal::Int(n), BilVal::Int(d)) => BilVal::Rat(Rat::new(*n as i128, *d as i128).unwrap_or_else(|e| panic!(\"{{}}\", e))), _ => panic!(\"rat\") }},"
+    );
+    let _ = writeln!(
+        out,
+        "        \"num\" => match &args[0] {{ BilVal::Rat(r) => BilVal::Int(r.num_i64().unwrap_or_else(|e| panic!(\"{{}}\", e))), _ => panic!(\"num\") }},"
+    );
+    let _ = writeln!(
+        out,
+        "        \"den\" => match &args[0] {{ BilVal::Rat(r) => BilVal::Int(r.den_i64().unwrap_or_else(|e| panic!(\"{{}}\", e))), _ => panic!(\"den\") }},"
     );
     let _ = writeln!(
         out,
@@ -405,7 +418,7 @@ fn emit_lir_val_expr(expr: &LirExpr, indent: usize) -> String {
             emit_lir_val_expr(inner, indent)
         ),
         LirExpr::Unary(UnaryOp::Neg, inner) => format!(
-            "match {} {{ BilVal::Int(i) => BilVal::Int(i.checked_neg().expect(\"Integer negation overflow\")), BilVal::Float(f) => BilVal::Float(-f), _ => panic!(\"-\") }}",
+            "match {} {{ BilVal::Int(i) => BilVal::Int(i.checked_neg().expect(\"Integer negation overflow\")), BilVal::Float(f) => BilVal::Float(-f), BilVal::Rat(r) => BilVal::Rat(r.checked_neg().unwrap_or_else(|e| panic!(\"{{}}\", e))), _ => panic!(\"-\") }}",
             emit_lir_val_expr(inner, indent)
         ),
         LirExpr::Binary(op, l, r) => format!(
@@ -887,6 +900,7 @@ mod aot_prelude_check {
     use std::fmt;
     use std::rc::Rc;
 
+    include!("rat.rs");
     include!("runtime_prelude.rs");
 
     #[test]

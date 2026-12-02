@@ -215,6 +215,7 @@ pub fn transpile_ontologic_sexpr(logic_src: &str) -> Result<String, String> {
                         "Integer" | "Int" => "Int",
                         "Boolean" | "Bool" => "Bool",
                         "Float" | "Double" => "Float",
+                        "Rat" => "Rat",
                         "String" => "String",
                         other => other,
                     };
