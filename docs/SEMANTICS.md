@@ -114,3 +114,18 @@ The latch is a `Bool` state variable declared by the user; setting it while alre
 For a `system` $S$ with invariant $I$ and transitions $t_i$ (guard $g_i$, update $u_i$), the emitted `step_<i>` states $\{I \wedge g_i\}\ u_i\ \{I \wedge post_i\}$ and Verus proves it, so $I$ is inductive over the steps. Together with $I$ holding at initialization, $I$ is a safety invariant of every behaviour of `next`, the disjunction of the transition relations.
 
 Not covered: liveness (LTL `~>`, `eventually`), which needs fairness and is checked only by `model-check`; `axiom`s that are assumed, not proved, so a wrong axiom is a runtime bug outside the transition system; and a proof that hand-written Rust refines `next` (the user's follow-on). Integers are mathematical in the spec and `i64` in the emitted code, so overflow is checked by Verus on the exec side.
+
+---
+
+## 6. Exact Rationals (`Rat`, `src/rat.rs`)
+
+`Rat` is an exact fraction for programs that must not use floating point (for example tax or pricing rules).
+
+- **Representation**: `num/den` as `i128`, always normalized: `den > 0`, `gcd(|num|, den) = 1`, zero is `0/1`. Equality, hashing and `model-check` state keys (`Q:num/den;`) are therefore structural.
+- **Construction**: `rat(n: Int, d: Int) -> Rat` normalizes (`rat(2, 4) == rat(1, 2)`, `rat(1, -2) == rat(-1, 2)`); `d == 0` is a runtime error. Only the two-argument form exists. `num(r)` and `den(r)` return the (normalized) numerator and denominator as `Int` and raise a runtime error when the value does not fit `i64`.
+- **Operators**: `+ - * /`, unary `-`, `== != < <= > >=`, and `min`, `max`, `abs` act on `Rat x Rat`. `/` is exact division (division by `rat(0, 1)` is a runtime error). Mixing `Int` and `Rat` is a type error; lift explicitly with `rat(n, 1)`. `%`, ranges, `sum` and `|> sum()` are `Int`-only (`sum` over `List<Rat>` is a type error).
+- **Checked arithmetic**: every operation is checked in `i128`. Overflow of the numerator/denominator (including `-i128::MIN`) raises a deterministic `RuntimeError` such as `Rational multiplication overflow: a * b`, and division by zero raises `Rational division by zero`. `eval`, `vm` and Native AOT share one implementation (`src/rat.rs` is pasted verbatim into generated programs) and produce identical results and messages. Comparison is exact and cannot overflow.
+- **Display**: always `n/d`, including integers (`5/1`, `0/1`), so a `Rat` is never mistaken for an `Int`.
+- **SMT**: `Rat` is the SMT sort `Real`; `rat(n, d)` is `(/ (to_real n) (to_real d))` and `/` on `Rat` is Real `/` (never `div`); the other operators map to their Real counterparts and `min`/`max`/`abs` to `ite`/`abs`. As with `Int`, SMT reasoning is over the unbounded mathematical domain (here $\mathbb{R}$, in practice $\mathbb{Q}$) while the runtime is `i128`-bounded: overflow is a runtime error that an SMT proof does not rule out, and `rat(n, 0)` / division by zero are unconstrained total values in SMT but runtime errors. `num` and `den` have no linear encoding, so a VC mentioning them is not encoded (the obligation falls back to bounded sampling, never a wrong SMT query). `bil-smt` has no `Real` support, so `Rat` VCs need `z3` (or `cvc5`); if the `z3` proof certificate checker cannot validate a Real or nonlinear proof the verdict is downgraded to `unknown`.
+- **Bounded sampling (`src/wp.rs`)**: `Rat` parameters are sampled at `-1`, `0`, `1/2` and `1`.
+- **Verus**: Verus/vstd has no rational type, and mapping `Rat` to `f64` would be unsound, so `bil emit-verus` rejects any program that mentions `Rat`, `rat`, `num` or `den`.

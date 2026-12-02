@@ -20,6 +20,8 @@
    - BFO-compatible `concept` hierarchies (`<:`) with compile-time DAG cycle linting and nominal subtyping inside Hindley-Milner type inference.
    - Dual ASCII / Unicode logical syntax (`forall`/`∀`, `exists`/`∃`, `=>`/`⇒`, `<=>`/`⇔`, `&&`/`∧`, `||`/`∨`, `!`/`¬`, `[]`/`▯`, `|>`/`▷`).
    - Built-in `.logic` S-expression importer (`bil import-ontologic <file.logic>`).
+5. **Exact Arithmetic (`Rat`)**:
+   - `Rat` is an exact, normalized fraction (`i128` numerator/denominator) with checked `+ - * /`, comparisons, `rat(n, d)`, `num`, `den`, `min`, `max` and `abs`. No floats and no rounding; overflow and division by zero are deterministic runtime errors, identical in `eval`, `vm` and native builds. SMT reasoning sees `Rat` as `Real`; `emit-verus` rejects it. See [`docs/SEMANTICS.md`](docs/SEMANTICS.md) section 6 and [`examples/rational.bil`](examples/rational.bil).
 
 ---
 
@@ -69,6 +71,7 @@ Requires `cargo-llvm-cov`, `cargo-audit` and z3 (on `PATH` or in `~/.local/bin`)
 - [`examples/arbiter_controller.bil`](examples/arbiter_controller.bil) — **Hardware & Digital Controllers**: Dual-channel asynchronous bus arbiter with overlapping nondeterministic request guards and progress `variant`.
 - [`examples/gcd_refinement.bil`](examples/gcd_refinement.bil) — **Verified Algorithms & Refinement**: Dijkstra's GCL greatest-common-divisor proved to refine an abstract FOL specification (`refines gcd_spec`).
 - [`examples/security_policy.bil`](examples/security_policy.bil) — **Zero-Trust Cloud Policy Auditing**: FOL compliance axioms and nondeterministic failover selection (`choose`).
+- [`examples/rational.bil`](examples/rational.bil) — **Exact Rational Arithmetic**: `Rat` fractions, a rate/interpolation contract with `requires`/`ensures` over `Rat`, and asserts (`check` and `run` work; `verify` needs `z3` for the Real-sorted obligations).
 
 ## License
 

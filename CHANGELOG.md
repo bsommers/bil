@@ -5,6 +5,11 @@ All notable changes to **`bil` (Bounded Invariant Logic)** will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Exact rational type `Rat`.** A `Rat` is an `i128` numerator/denominator pair kept normalized (positive denominator, lowest terms, zero is `0/1`), so `rat(2, 4) == rat(1, 2)` and structural equality, hashing and `model-check` state keys are sound. Operators `+ - * /`, unary `-` and `== != < <= > >=` act on `Rat x Rat` only (no implicit `Int`/`Rat` mixing: write `rat(n, 1)`). Builtins: `rat(n: Int, d: Int) -> Rat`, `num(r) -> Int`, `den(r) -> Int`, and `min`/`max`/`abs` over `Rat`. Overflow, division by zero and an `Int`-unrepresentable `num`/`den` are deterministic runtime errors with identical messages in `eval`, `vm` and native builds (`src/rat.rs`, shared verbatim with the generated native runtime). Values print as `n/d` (integers as `5/1`). `wp` bounded sampling draws `-1, 0, 1/2, 1`; the SMT encoder maps `Rat` to `Real`, `rat(n, d)` to `(/ (to_real n) (to_real d))` and leaves `num`/`den` unencoded (unsupported, never wrong). `emit-verus` rejects programs that use `Rat` because Verus has no rational type. New `examples/rational.bil`; `sum` over `List<Rat>` is not supported yet.
+
 ## [v0.8.1] - 2026-11-07
 
 ### Added
