@@ -202,10 +202,10 @@ Analysis: `docs/SOLVER-CONSIDERATIONS.md` (option D). Effort is an estimate: 8 t
 
 ## Milestone 9 (v0.9.0): Unbounded `do … od` SMT Proofs & `emit-verus` Completeness
 
-### Phase 9.1: Unbounded `do … od` verification in SMT (`src/wp.rs`, `src/unfold.rs`, `src/smt.rs`)
-- 9.1.1 Support recursive pure functions in loop invariants and contracts via SMT uninterpreted function declarations + one-step defining axioms / congruence in `src/unfold.rs` and `src/smt.rs`, and add `variant` on `gcd_val` in `examples/gcd_refinement.bil`.
-- 9.1.2 Infer `do … od` state variable types for arbitrary initializer expressions in `src/wp.rs` and prove `DoOdInitialization`, `DoOdPreservation`, `DoOdVariantNonNegative`, `DoOdVariantDecrease`, and `DoOdExitPostcondition` unboundedly via SMT (`z3` proof-checked / `bil-smt`).
-- 9.1.3 Update `docs/index.html` §3 (`examples/gcd_refinement.bil` output excerpt) and regression tests (`tests/bil_tests.rs`, `tests/cli.rs`).
+### Phase 9.1: Unbounded `do … od` verification in SMT (`src/wp.rs`, `src/unfold.rs`, `src/smt.rs`) — DONE
+- 9.1.1 Support recursive pure functions in loop invariants and contracts via SMT uninterpreted function declarations + one-step defining axioms / congruence in `src/unfold.rs` and `src/smt.rs` (with `src/proof_check.rs` curried-implication congruence + integer square identities and `src/bil_smt.rs` `Int`-arg Ackermannization), and add `variant max(0, u + v)` + subtraction form on `gcd_val` in `examples/gcd_refinement.bil`. — DONE
+- 9.1.2 Infer `do … od` state variable types for arbitrary initializer expressions via `TypeEnv` in `src/wp.rs` and prove `DoOdInitialization`, `DoOdPreservation`, `DoOdVariantNonNegative`, `DoOdVariantDecrease`, and `DoOdExitPostcondition` unboundedly via SMT (`z3` proof-checked / `bil-smt`). (`examples/gcd_refinement.bil` proves 18/19 obligations via proof-checked `z3` and 17/19 via `bil-smt`; only the nonlinear `mod` divisibility exit postcondition remains `BOUNDED`.) — DONE
+- 9.1.3 Update `docs/index.html` §3 (`examples/gcd_refinement.bil` output excerpt) and regression tests (`tests/bil_tests.rs`, `tests/cli.rs`, `tests/soundness.rs`). — DONE
 
 ### Phase 9.2: `emit-verus` completeness (`src/verus.rs`, `tests/verus_emit.rs`)
 - 9.2.1 Emit valid Verus functional struct update syntax for `Expr::RecordWith` in `spec` contexts (`in_spec == true`) and non-cloning field updates in `exec` contexts (`src/verus.rs`).

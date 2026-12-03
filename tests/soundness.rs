@@ -754,3 +754,195 @@ fn recursion_with_a_variant_is_proved_by_induction_and_bad_variants_are_refuted(
         );
     }
 }
+
+#[test]
+fn do_od_recursive_invariant_soundness_rejects_broken_invariants_variants_and_nondet_fns() {
+    use bil::wp::{ObligationKind, Status};
+
+    let src = r#"
+        fn gcd_val(u: Int, v: Int) -> Int
+          variant max(0, u + v)
+        =
+          if u <= 0 || v <= 0         -> 0
+          [] u > 0 && v > 0 && u == v -> u
+          [] u > 0 && v > 0 && u > v  -> gcd_val(u - v, v)
+          [] u > 0 && v > 0 && v > u  -> gcd_val(u, v - u)
+          fi
+
+        // Negative 1: broken initialization invariant
+        fn bad_init(a: Int, b: Int) -> Int
+          requires a > 0 && b > 0
+          ensures  result > 0
+        =
+          do x = a, y = b
+            invariant x > 0 && y > 0 && gcd_val(x, y) == gcd_val(a, b) + 1
+            variant   x + y
+          :
+            x > y -> x := x - y
+          [] y > x -> y := y - x
+          od
+          then x
+
+        // Negative 2: broken preservation update (x := x - 1 breaks gcd_val invariant)
+        fn bad_step(a: Int, b: Int) -> Int
+          requires a > 0 && b > 0
+          ensures  result == gcd_val(a, b)
+        =
+          do x = a, y = b
+            invariant x > 0 && y > 0 && gcd_val(x, y) == gcd_val(a, b)
+            variant   x + y
+          :
+            x > y -> x := x - 1
+          [] y > x -> y := y - x
+          od
+          then x
+
+        // Negative 3: bad variant (x - y can be negative when y > x)
+        fn bad_variant(a: Int, b: Int) -> Int
+          requires a > 0 && b > 0
+          ensures  result == gcd_val(a, b)
+        =
+          do x = a, y = b
+            invariant x > 0 && y > 0 && gcd_val(x, y) == gcd_val(a, b)
+            variant   x - y
+          :
+            x > y -> x := x - y
+          [] y > x -> y := y - x
+          od
+          then x
+
+        // Negative 4: non-terminating variant function without ensures must be REFUTED
+        // and must NOT be granted an SMT UF defining axiom in callers.
+        fn spin_no_ens(n: Int) -> Int
+          variant n
+        =
+          if n <= 0 -> 0
+          [] n > 0  -> spin_no_ens(n)
+          fi
+
+        fn uses_spin(k: Int) -> Int
+          requires k >= 0
+          ensures  result >= 0
+        =
+          do x = k
+            invariant x >= 0 && spin_no_ens(x) == spin_no_ens(k)
+            variant   x
+          :
+            x > 0 -> x := x - 1
+          od
+          then x
+
+        // Negative 5: direct-body non-terminating variant without ensures must be REFUTED
+        fn div_no_ens(n: Int) -> Int
+          variant n
+        = div_no_ens(n + 1)
+
+        // Negative 6: overlapping nondeterministic if..fi guards must NOT become a deterministic SMT UF
+        fn nd_rec(n: Int) -> Int
+          variant max(0, n)
+        =
+          if n <= 0 -> 0
+          [] n > 0  -> nd_rec(n - 1)
+          [] n > 0  -> nd_rec(n - 1) + 1
+          fi
+
+        fn uses_nd_false(k: Int) -> Int
+          requires k > 0
+          ensures  false
+        =
+          do x = k
+            invariant x >= 0 && nd_rec(x) == nd_rec(k)
+            variant   x
+          :
+            x > 0 -> x := x - 1
+          od
+          then x
+
+        // Positive: iterative sum_to proving all 5 do..od obligations via UF defining axiom + proved ensures
+        fn sum_to(n: Int) -> Int
+          requires n >= 0
+          ensures  2 * result == n * (n + 1)
+          variant  n
+        =
+          if n == 0 -> 0
+          [] n > 0  -> n + sum_to(n - 1)
+          fi
+
+        fn sum_iter(n: Int) -> Int
+          requires n >= 0
+          ensures  result == sum_to(n) && 2 * result == n * (n + 1)
+        =
+          do i = 0, acc = 0
+            invariant 0 <= i && i <= n && acc == sum_to(i)
+            variant   n - i
+          :
+            i < n -> i := i + 1, acc := acc + (i + 1)
+          od
+          then acc
+    "#;
+
+    let obs = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || verify_source(src).expect("should typecheck"))
+        .unwrap()
+        .join()
+        .unwrap();
+
+    let find = |fn_name: &str, kind: ObligationKind| {
+        obs.iter()
+            .find(|o| o.fn_name == fn_name && o.kind == kind)
+            .unwrap_or_else(|| panic!("missing {} {:?}", fn_name, kind))
+    };
+
+    assert!(matches!(
+        find("bad_init", ObligationKind::DoOdInitialization).status,
+        Status::Refuted { .. }
+    ));
+    assert!(matches!(
+        find("bad_step", ObligationKind::DoOdPreservation(0)).status,
+        Status::Refuted { .. }
+    ));
+    assert!(matches!(
+        find("bad_variant", ObligationKind::DoOdVariantNonNegative(1)).status,
+        Status::Refuted { .. }
+    ));
+    assert!(
+        obs.iter()
+            .any(|o| o.fn_name == "spin_no_ens" && matches!(o.status, Status::Refuted { .. })),
+        "spin_no_ens must be refuted"
+    );
+    assert!(
+        !obs.iter()
+            .any(|o| o.fn_name == "uses_spin" && matches!(o.status, Status::Proved { .. })),
+        "uses_spin must never be proved via an unverified recursive function"
+    );
+    assert!(
+        obs.iter()
+            .any(|o| o.fn_name == "div_no_ens" && matches!(o.status, Status::Refuted { .. })),
+        "div_no_ens must be refuted"
+    );
+    assert!(
+        matches!(
+            find("uses_nd_false", ObligationKind::DoOdExitPostcondition).status,
+            Status::Refuted { .. }
+        ),
+        "nondeterministic nd_rec must never produce contradictory UF axioms that prove false"
+    );
+    assert!(
+        matches!(
+            find("uses_nd_false", ObligationKind::DoOdInitialization).status,
+            Status::Refuted { .. }
+        ),
+        "nondeterministic nd_rec(k) == nd_rec(k) must NOT be proved as a deterministic UF"
+    );
+    if bil::smt::find_solver_binary("z3").is_some() {
+        for ob in obs.iter().filter(|o| o.fn_name == "sum_iter") {
+            assert!(
+                matches!(ob.status, Status::Proved { .. }),
+                "sum_iter {:?} should be PROVED, got {:?}",
+                ob.kind,
+                ob.status
+            );
+        }
+    }
+}

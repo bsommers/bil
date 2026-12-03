@@ -354,10 +354,9 @@ pub fn attach_model(mut res: ProverResult, script: &str) -> ProverResult {
     res
 }
 
-/// Renders the constants of an SMT-LIB2 `(get-model)` answer as `{ a = 1, b = -2 }`, the same shape as
-/// bounded counterexamples. Functions with arguments (ontology predicates, fields) are skipped.
-/// Returns `None` when the output holds no constant definitions.
-pub fn parse_smt_model(output: &str) -> Option<String> {
+/// Extracts constant definitions `(define-fun NAME () SORT VALUE)` from an SMT-LIB2 `(get-model)`
+/// output into a map from constant name to rendered value string.
+pub fn parse_smt_model_map(output: &str) -> std::collections::BTreeMap<String, String> {
     let tokens = tokenize_sexpr(output);
     let mut pos = 0;
     let mut assignments = std::collections::BTreeMap::new();
@@ -378,6 +377,14 @@ pub fn parse_smt_model(output: &str) -> Option<String> {
             pos += 1;
         }
     }
+    assignments
+}
+
+/// Renders the constants of an SMT-LIB2 `(get-model)` answer as `{ a = 1, b = -2 }`, the same shape as
+/// bounded counterexamples. Functions with arguments (ontology predicates, fields) are skipped.
+/// Returns `None` when the output holds no constant definitions.
+pub fn parse_smt_model(output: &str) -> Option<String> {
+    let assignments = parse_smt_model_map(output);
     if assignments.is_empty() {
         return None;
     }
@@ -904,6 +911,19 @@ pub fn emit_vc_smt2_header(
     include_axioms: bool,
     proved_lemmas: &[ProofDecl],
 ) -> Option<String> {
+    emit_vc_smt2_header_with_ufs(program, ontology, params, include_axioms, proved_lemmas, &[])
+}
+
+/// Like [`emit_vc_smt2_header`], also declaring uninterpreted SMT functions (`fn_<name>`) for
+/// verified pure recursive `bil` functions referenced by the Verification Condition(s).
+pub fn emit_vc_smt2_header_with_ufs(
+    program: &Program,
+    ontology: &OntologyRegistry,
+    params: &[Param],
+    include_axioms: bool,
+    proved_lemmas: &[ProofDecl],
+    uf_decls: &[crate::unfold::UfDecl],
+) -> Option<String> {
     let mut lines = Vec::new();
     if include_axioms {
         lines.push(emit_ontology_smt2_base(program, ontology));
@@ -963,6 +983,22 @@ pub fn emit_vc_smt2_header(
             }
         }
     }
+    for uf in uf_decls {
+        let fname = format!("fn_{}", sanitize_smt_ident(&uf.name));
+        if seen.insert(fname.clone()) {
+            let mut arg_sorts = Vec::with_capacity(uf.params.len());
+            for pty in &uf.params {
+                arg_sorts.push(map_type_to_smt_opt(pty, ontology, program)?);
+            }
+            let ret_sort = map_type_to_smt_opt(&uf.ret_ty, ontology, program)?;
+            lines.push(format!(
+                "(declare-fun {} ({}) {})",
+                fname,
+                arg_sorts.join(" "),
+                ret_sort
+            ));
+        }
+    }
 
     // Only include previously SMT-proved parameterless `proof` lemmas as assumptions
     for pr in proved_lemmas {
@@ -995,31 +1031,77 @@ pub fn emit_vc_smt2(
     include_axioms: bool,
     proved_lemmas: &[ProofDecl],
 ) -> Option<String> {
-    let vc_smt = vc_to_smt(program, ontology, vc)?;
-    let mut s = emit_vc_smt2_header(program, ontology, params, include_axioms, proved_lemmas)?;
+    let empty = BTreeSet::new();
+    let ctx = crate::unfold::UnfoldContext {
+        enclosing_fn: None,
+        recursive_ufs: &empty,
+    };
+    emit_vc_smt2_with_context(program, ontology, params, vc, include_axioms, proved_lemmas, &ctx)
+        .map(|(script, _)| script)
+}
+
+/// Like [`emit_vc_smt2`], returning `(smt2_script, uses_recursive_uf)` using `ctx`.
+pub fn emit_vc_smt2_with_context(
+    program: &Program,
+    ontology: &OntologyRegistry,
+    params: &[Param],
+    vc: &Expr,
+    include_axioms: bool,
+    proved_lemmas: &[ProofDecl],
+    ctx: &crate::unfold::UnfoldContext<'_>,
+) -> Option<(String, bool)> {
+    let (vc_smt, uf_decls) = vc_to_smt_with_context(program, ontology, vc, ctx)?;
+    let uses_uf = !uf_decls.is_empty();
+    let mut s = emit_vc_smt2_header_with_ufs(
+        program,
+        ontology,
+        params,
+        include_axioms,
+        proved_lemmas,
+        &uf_decls,
+    )?;
     s.push_str(&format!(
         ";; Refutation of VC: {}\n(assert (not {}))\n(check-sat)\n",
         crate::expr_utils::format_expr_concise(vc),
         vc_smt
     ));
-    Some(s)
+    Some((s, uses_uf))
 }
 
 /// Translates a Verification Condition to SMT-LIB2, unfolding calls to user-defined functions first.
 /// The fresh values that unfolding introduces (results of recursive calls and of `if..fi`) are
 /// universally quantified.
 pub fn vc_to_smt(program: &Program, ontology: &OntologyRegistry, vc: &Expr) -> Option<String> {
-    let unfolded = crate::unfold::unfold_user_calls(program, vc)?;
-    let body = expr_to_smt(&unfolded.expr, ontology, None)?;
+    let empty = BTreeSet::new();
+    let ctx = crate::unfold::UnfoldContext {
+        enclosing_fn: None,
+        recursive_ufs: &empty,
+    };
+    vc_to_smt_with_context(program, ontology, vc, &ctx).map(|(s, _)| s)
+}
+
+/// Like [`vc_to_smt`], returning `(smt_term, required_uf_decls)` using `ctx`.
+pub fn vc_to_smt_with_context(
+    program: &Program,
+    ontology: &OntologyRegistry,
+    vc: &Expr,
+    ctx: &crate::unfold::UnfoldContext<'_>,
+) -> Option<(String, Vec<crate::unfold::UfDecl>)> {
+    let unfolded = crate::unfold::unfold_user_calls_with_context(program, vc, ctx)?;
+    let uf_names: BTreeSet<String> = unfolded.uf_decls.iter().map(|d| d.name.clone()).collect();
+    let body = expr_to_smt_with_ufs(&unfolded.expr, ontology, None, &uf_names)?;
     if unfolded.fresh.is_empty() {
-        return Some(body);
+        return Some((body, unfolded.uf_decls));
     }
     let mut binders = Vec::with_capacity(unfolded.fresh.len());
     for (name, ty) in &unfolded.fresh {
         let sort = map_type_to_smt_opt(ty, ontology, program)?;
         binders.push(format!("({} {})", sanitize_smt_ident(name), sort));
     }
-    Some(format!("(forall ({}) {})", binders.join(" "), body))
+    Some((
+        format!("(forall ({}) {})", binders.join(" "), body),
+        unfolded.uf_decls,
+    ))
 }
 
 fn map_type_to_smt(ty: &TypeExpr, ontology: &OntologyRegistry) -> String {
@@ -1036,7 +1118,7 @@ fn map_type_to_smt(ty: &TypeExpr, ontology: &OntologyRegistry) -> String {
     }
 }
 
-fn map_type_to_smt_opt(
+pub(crate) fn map_type_to_smt_opt(
     ty: &TypeExpr,
     ontology: &OntologyRegistry,
     program: &Program,
@@ -1065,11 +1147,22 @@ fn map_type_to_smt_opt(
 
 /// Translates a `bil` AST `Expr` into SMT-LIB2 syntax (`OntoLogic/Emitters/SMT.hs::emitFOLToSMT`
 /// + `clif2OntoLogic/verify/smt.py::sentence_to_smtlib2`).
-#[allow(clippy::only_used_in_recursion)]
 pub fn expr_to_smt(
     expr: &Expr,
     ontology: &OntologyRegistry,
     entity_var: Option<&str>,
+) -> Option<String> {
+    expr_to_smt_with_ufs(expr, ontology, entity_var, &BTreeSet::new())
+}
+
+/// Like [`expr_to_smt`], encoding calls to functions listed in `uf_names` as SMT uninterpreted
+/// function applications `(fn_<name> args...)`.
+#[allow(clippy::only_used_in_recursion)]
+pub fn expr_to_smt_with_ufs(
+    expr: &Expr,
+    ontology: &OntologyRegistry,
+    entity_var: Option<&str>,
+    uf_names: &BTreeSet<String>,
 ) -> Option<String> {
     match expr {
         Expr::Int(v) => {
@@ -1088,15 +1181,15 @@ pub fn expr_to_smt(
         Expr::Str(s) => Some(format!("\"{}\"", s.replace('"', "\"\""))),
         Expr::Var(v) => Some(sanitize_smt_ident(v)),
         Expr::Unary { op, expr: inner } => {
-            let sub = expr_to_smt(inner, ontology, entity_var)?;
+            let sub = expr_to_smt_with_ufs(inner, ontology, entity_var, uf_names)?;
             match op {
                 UnaryOp::Not => Some(format!("(not {})", sub)),
                 UnaryOp::Neg => Some(format!("(- {})", sub)),
             }
         }
         Expr::Binary { op, left, right } => {
-            let l = expr_to_smt(left, ontology, entity_var)?;
-            let r = expr_to_smt(right, ontology, entity_var)?;
+            let l = expr_to_smt_with_ufs(left, ontology, entity_var, uf_names)?;
+            let r = expr_to_smt_with_ufs(right, ontology, entity_var, uf_names)?;
             let smt_op = match op {
                 BinOp::Implies => "=>",
                 BinOp::Iff | BinOp::Eq => "=",
@@ -1117,7 +1210,7 @@ pub fn expr_to_smt(
             Some(format!("({} {} {})", smt_op, l, r))
         }
         Expr::FieldAccess { base, field } => {
-            let b = expr_to_smt(base, ontology, entity_var)?;
+            let b = expr_to_smt_with_ufs(base, ontology, entity_var, uf_names)?;
             let fid = format!("field_{}", sanitize_smt_ident(field));
             Some(format!("({} {})", fid, b))
         }
@@ -1137,7 +1230,7 @@ pub fn expr_to_smt(
             if let Expr::Var(cname) = &**domain {
                 if ontology.concepts.contains_key(cname) {
                     let cid = sanitize_smt_ident(cname);
-                    let inner = expr_to_smt(body, ontology, Some(&vname))?;
+                    let inner = expr_to_smt_with_ufs(body, ontology, Some(&vname), uf_names)?;
                     let relativized = if matches!(kind, QuantifierKind::Forall) {
                         format!("(=> (is_{} {}) {})", cid, vname, inner)
                     } else {
@@ -1154,9 +1247,9 @@ pub fn expr_to_smt(
                 right,
             } = &**domain
             {
-                let lo = expr_to_smt(left, ontology, entity_var)?;
-                let hi = expr_to_smt(right, ontology, entity_var)?;
-                let inner = expr_to_smt(body, ontology, entity_var)?;
+                let lo = expr_to_smt_with_ufs(left, ontology, entity_var, uf_names)?;
+                let hi = expr_to_smt_with_ufs(right, ontology, entity_var, uf_names)?;
+                let inner = expr_to_smt_with_ufs(body, ontology, entity_var, uf_names)?;
                 let guard = format!("(and (>= {} {}) (<= {} {}))", vname, lo, vname, hi);
                 let relativized = if matches!(kind, QuantifierKind::Forall) {
                     format!("(=> {} {})", guard, inner)
@@ -1186,22 +1279,35 @@ pub fn expr_to_smt(
             }
             Some(format!(
                 "(ite {} {} {})",
-                expr_to_smt(&then_b.guard, ontology, entity_var)?,
-                expr_to_smt(a, ontology, entity_var)?,
-                expr_to_smt(b, ontology, entity_var)?
+                expr_to_smt_with_ufs(&then_b.guard, ontology, entity_var, uf_names)?,
+                expr_to_smt_with_ufs(a, ontology, entity_var, uf_names)?,
+                expr_to_smt_with_ufs(b, ontology, entity_var, uf_names)?
             ))
         }
         Expr::Call { func, args } => {
-            let b = crate::builtins::BuiltinFn::from_name(func)?;
-            let mut smt_args = Vec::with_capacity(args.len());
-            for a in args {
-                smt_args.push(expr_to_smt(a, ontology, entity_var)?);
+            if let Some(b) = crate::builtins::BuiltinFn::from_name(func) {
+                let mut smt_args = Vec::with_capacity(args.len());
+                for a in args {
+                    smt_args.push(expr_to_smt_with_ufs(a, ontology, entity_var, uf_names)?);
+                }
+                return b.to_smt(&smt_args, args);
             }
-            b.to_smt(&smt_args, args)
+            if uf_names.contains(func) {
+                let mut smt_args = Vec::with_capacity(args.len());
+                for a in args {
+                    smt_args.push(expr_to_smt_with_ufs(a, ontology, entity_var, uf_names)?);
+                }
+                let fname = format!("fn_{}", sanitize_smt_ident(func));
+                if smt_args.is_empty() {
+                    return Some(fname);
+                }
+                return Some(format!("({} {})", fname, smt_args.join(" ")));
+            }
+            None
         }
         Expr::LetIn { name, value, body } => {
-            let v = expr_to_smt(value, ontology, entity_var)?;
-            let b = expr_to_smt(body, ontology, entity_var)?;
+            let v = expr_to_smt_with_ufs(value, ontology, entity_var, uf_names)?;
+            let b = expr_to_smt_with_ufs(body, ontology, entity_var, uf_names)?;
             Some(format!("(let (({} {})) {})", sanitize_smt_ident(name), v, b))
         }
         _ => None,

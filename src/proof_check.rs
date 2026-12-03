@@ -1007,10 +1007,40 @@ fn terms_congruent(a: &Term, b: &Term, prem_pairs: &BTreeSet<(&Term, &Term)>) ->
     if l_items.len() != r_items.len() || l_items.first() != r_items.first() {
         return false;
     }
-    l_items[1..]
+    if l_items[1..]
         .iter()
         .zip(r_items[1..].iter())
         .all(|(sa, sb)| terms_congruent(sa, sb, prem_pairs))
+    {
+        return true;
+    }
+    // Z3's proof pretty-printer displays nested implications `(=> A (=> B C))` as `(=> (and A B) C)`
+    // while emitting `monotonicity` premises `(= A A')` and `(= (=> B C) D')`.
+    if l_items.len() == 3 && l_items[0] == Term::Atom("=>".into()) {
+        if let Term::App(and_items) = &l_items[1] {
+            if and_items.len() >= 3 && and_items[0] == Term::Atom("and".into()) {
+                let head = &and_items[1];
+                let rest_lhs = if and_items.len() == 3 {
+                    and_items[2].clone()
+                } else {
+                    let mut v = vec![Term::Atom("and".into())];
+                    v.extend(and_items[2..].iter().cloned());
+                    Term::App(v)
+                };
+                let curried_rhs = Term::App(vec![
+                    Term::Atom("=>".into()),
+                    rest_lhs,
+                    l_items[2].clone(),
+                ]);
+                if terms_congruent(head, &r_items[1], prem_pairs)
+                    && terms_congruent(&curried_rhs, &r_items[2], prem_pairs)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn check_monotonicity(prems: &[Term], concl: &Term) -> bool {
@@ -1354,10 +1384,22 @@ fn fourier_motzkin_unsat(mut ineqs: Vec<(LinMap, i128)>) -> bool {
                 && items[0] == Term::Atom("*".into())
                 && items[1] == items[2]
             {
-                // Square non-negativity: X * X >= 0  <=>  -(X * X) <= 0
+                // Integer square identities valid for all X in Z:
+                //   X * X >= 0  <=>  -(X * X) <= 0
+                //   X * X >= X  <=>  X - (X * X) <= 0  (since X * (X - 1) >= 0)
+                //   X * X >= -X <=> -X - (X * X) <= 0  (since X * (X + 1) >= 0)
                 let mut m_sq = BTreeMap::new();
                 m_sq.insert(v.clone(), -1);
                 ineqs.push((m_sq, 0));
+
+                let (x_m, x_c) = parse_linear_expr(&items[1], &empty_subs);
+                let mut m_ge_x = x_m.clone();
+                *m_ge_x.entry(v.clone()).or_insert(0) -= 1;
+                ineqs.push((m_ge_x, x_c));
+
+                let mut m_ge_neg_x: LinMap = x_m.into_iter().map(|(k, c)| (k, -c)).collect();
+                *m_ge_neg_x.entry(v.clone()).or_insert(0) -= 1;
+                ineqs.push((m_ge_neg_x, -x_c));
             }
             if items.len() == 3
                 && matches!(&items[0], Term::Atom(op) if op == "div" || op == "mod")

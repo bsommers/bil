@@ -213,7 +213,7 @@ pub fn instantiate_entity_quantifiers(smt2_input: &str) -> Result<String, OutOfF
                         };
                         let asort = SmtSort::parse(aname)
                             .ok_or_else(|| OutOfFragment::UnsupportedSort(aname.clone()))?;
-                        if asort != SmtSort::Entity {
+                        if !matches!(asort, SmtSort::Entity | SmtSort::Int) {
                             return Err(OutOfFragment::FunctionNonEntityArg(name.clone()));
                         }
                         parsed_args.push(asort);
@@ -2681,10 +2681,17 @@ pub fn run_bil_smt(smt2_input: &str) -> ProverResult {
                         }
                         scope.consts.insert(name.clone(), ret);
                     } else {
+                        let parsed_args: Vec<SmtSort> = arg_sorts
+                            .iter()
+                            .map(|a| match a {
+                                SExpr::Atom(aname) => SmtSort::parse(aname).unwrap(),
+                                _ => unreachable!(),
+                            })
+                            .collect();
                         scope.funs.insert(
                             name.clone(),
                             FunSig {
-                                args: vec![SmtSort::Entity; arg_sorts.len()],
+                                args: parsed_args,
                                 ret,
                             },
                         );

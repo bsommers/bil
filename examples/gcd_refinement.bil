@@ -9,10 +9,13 @@ spec gcd_spec(a: Int, b: Int) -> Int
   ensures  result > 0 && (a % result == 0) && (b % result == 0)
            && (forall d in 1..=min(a, b) : (a % d == 0 && b % d == 0) => d <= result)
 
-fn gcd_val(u: Int, v: Int) -> Int =
-  if u <= 0 || v < 0 -> 0
-  [] u > 0 && v == 0 -> u
-  [] u > 0 && v > 0  -> gcd_val(v, u % v)
+fn gcd_val(u: Int, v: Int) -> Int
+  variant max(0, u + v)
+=
+  if u <= 0 || v <= 0         -> 0
+  [] u > 0 && v > 0 && u == v -> u
+  [] u > 0 && v > 0 && u > v  -> gcd_val(u - v, v)
+  [] u > 0 && v > 0 && v > u  -> gcd_val(u, v - u)
   fi
 
 // 1b. Verus-style Deductive Ghost Lemma (`proof`) — verified via SMT & erased at runtime (LIR)

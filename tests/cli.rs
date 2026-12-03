@@ -564,3 +564,83 @@ fn fake_rustc(dir: &Path, marker: &Path) -> PathBuf {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
+
+#[test]
+fn verify_gcd_refinement_proves_loop_invariants_and_variants_end_to_end() {
+    let out_bil = bil(&[
+        "verify",
+        "examples/gcd_refinement.bil",
+        "--prover",
+        "bil-smt",
+        "--allow-bounded",
+    ]);
+    let text_bil = stdout(&out_bil);
+    assert_eq!(out_bil.status.code(), Some(0), "{text_bil}");
+    for needle in [
+        "[PROVED (by bil-smt)] fn `gcd` — do..od Invariant Initialization",
+        "[PROVED (by bil-smt)] fn `gcd` — do..od Invariant Preservation Branch #1",
+        "[PROVED (by bil-smt)] fn `gcd` — do..od Invariant Preservation Branch #2",
+        "[PROVED (by bil-smt)] fn `gcd` — do..od Variant Non-Negativity Branch #1",
+        "[PROVED (by bil-smt)] fn `gcd` — do..od Variant Strict Decrease Branch #1",
+        "[PROVED (by bil-smt)] fn `gcd` — do..od Variant Non-Negativity Branch #2",
+        "[PROVED (by bil-smt)] fn `gcd` — do..od Variant Strict Decrease Branch #2",
+    ] {
+        assert!(text_bil.contains(needle), "missing `{needle}` in:\n{text_bil}");
+    }
+
+    if bil::smt::find_solver_binary("z3").is_some() {
+        let out_z3 = bil(&["verify", "examples/gcd_refinement.bil", "--allow-bounded"]);
+        let text_z3 = stdout(&out_z3);
+        assert_eq!(out_z3.status.code(), Some(0), "{text_z3}");
+        for needle in [
+            "[PROVED (by z3)] fn `gcd` — do..od Invariant Initialization",
+            "[PROVED (by z3)] fn `gcd` — do..od Invariant Preservation Branch #1",
+            "[PROVED (by z3)] fn `gcd` — do..od Invariant Preservation Branch #2",
+            "[PROVED (by z3)] fn `gcd` — do..od Variant Strict Decrease Branch #1",
+            "[PROVED (by z3)] fn `gcd` — do..od Variant Strict Decrease Branch #2",
+            "fn `gcd` — do..od Exit Correctness",
+        ] {
+            assert!(text_z3.contains(needle), "missing `{needle}` in:\n{text_z3}");
+        }
+    }
+
+    // A pure do..od program with a recursive invariant and a Bool-state loop must exit 0
+    // strictly (without `--allow-bounded`) under both default auto (z3) and standalone bil-smt.
+    let dir = scratch_dir("do-od-strict-proved");
+    let src = write_source(
+        &dir,
+        "fn gcd_val(u: Int, v: Int) -> Int variant max(0, u + v) =\n\
+           if u <= 0 || v <= 0 -> 0\n\
+           [] u > 0 && v > 0 && u == v -> u\n\
+           [] u > 0 && v > 0 && u > v -> gcd_val(u - v, v)\n\
+           [] u > 0 && v > 0 && v > u -> gcd_val(u, v - u)\n\
+           fi\n\
+         fn gcd_pure(a: Int, b: Int) -> Int\n\
+           requires a > 0 && b > 0\n\
+           ensures  result > 0 && result == gcd_val(a, b)\n\
+         =\n\
+           do x = a, y = b\n\
+             invariant x > 0 && y > 0 && gcd_val(x, y) == gcd_val(a, b)\n\
+             variant   x + y\n\
+           :\n\
+             x > y -> x := x - y\n\
+           [] y > x -> y := y - x\n\
+           od\n\
+           then x\n\
+         fn countdown_flag(n: Int) -> Bool\n\
+           requires n >= 0\n\
+           ensures  result == true\n\
+         =\n\
+           do i = n, done = (n == 0)\n\
+             invariant i >= 0 && (done == (i == 0))\n\
+             variant   i\n\
+           :\n\
+             !done -> i := i - 1, done := (i - 1 == 0)\n\
+           od\n\
+           then done\n",
+    );
+    let strict_auto = bil(&["verify", src.to_str().unwrap()]);
+    assert_eq!(strict_auto.status.code(), Some(0), "{}", stdout(&strict_auto));
+    let strict_bil = bil(&["verify", src.to_str().unwrap(), "--prover", "bil-smt"]);
+    assert_eq!(strict_bil.status.code(), Some(0), "{}", stdout(&strict_bil));
+}

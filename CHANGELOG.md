@@ -5,6 +5,16 @@ All notable changes to **`bil` (Bounded Invariant Logic)** will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Unbounded `do … od` SMT verification with recursive pure functions (`src/unfold.rs`, `src/smt.rs`, `src/wp.rs`, `src/proof_check.rs`, `src/bil_smt.rs`, Phase 9.1).**
+  - Verified terminating, pure, deterministic recursive functions (with proved `variant` termination and SMT-proved pairwise-disjoint `if … fi` guards) are now encoded in downstream loop invariants and contracts as SMT uninterpreted functions (`fn_<name>`) with ground one-step defining axioms and proved `ensures` assumptions, preserving congruence (`f(x) == f(x)`) without non-terminating quantifier instantiation. Countermodels from finite one-step UF abstraction are validated against the interpreter so spurious models downgrade to `Unknown`/`BoundedOnly` rather than false `Refuted`, while real counterexamples stay `Refuted`.
+  - Functions declaring `variant` without `ensures` now still generate and check termination obligations on recursive calls.
+  - `do … od` state variable types in `src/wp.rs` are now inferred via `TypeEnv` for arbitrary initializer expressions (`Bool`, `String`, `Concept` with `with` updates, ADTs, function calls, expressions over earlier loop variables) instead of defaulting non-parameter initializers to `Int`.
+  - `src/proof_check.rs` adds curried-implication congruence handling for Z3's `monotonicity` pretty-printing of nested `=>` and exact integer square identities (`X * X >= X`, `X * X >= -X`); `src/bil_smt.rs` extends Ackermannized `QF_UFLIA` uninterpreted functions to `Int` argument sorts alongside `Entity`.
+  - `examples/gcd_refinement.bil` gives `gcd_val` a subtraction definition with `variant max(0, u + v)`: `18/19` obligations (including `do … od` initialization, both preservation branches, and both variant non-negativity/decrease branches) are now `PROVED (by z3)` with checked proof certificates (and `17/19` `PROVED (by bil-smt)`), leaving only `DoOdExitPostcondition` (`a % x == 0 && b % x == 0 && forall d ...` nonlinear `mod` induction) as `BOUNDED`.
+
 ## [v0.8.1] - 2026-11-07
 
 ### Added

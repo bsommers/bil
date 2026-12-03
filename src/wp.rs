@@ -3,10 +3,13 @@ use crate::eval::{Interpreter, Value};
 pub use crate::expr_utils::{extract_int_constants, format_expr_concise, free_vars, subst_expr};
 use crate::ontology::OntologyRegistry;
 use crate::smt::{
-    attach_model, emit_vc_smt2, emit_vc_smt2_header, evaluate_vc_agreement, vc_to_smt,
-    parse_smt_model, run_smt_incremental_batch_with_prover, run_smt_prover, AgreementOutcome,
-    Prover, ProverResult, Verdict,
+    attach_model, emit_vc_smt2_header_with_ufs, emit_vc_smt2_with_context, evaluate_vc_agreement,
+    map_type_to_smt_opt, parse_smt_model, parse_smt_model_map,
+    run_smt_incremental_batch_with_prover, run_smt_prover, sanitize_smt_ident,
+    vc_to_smt_with_context, AgreementOutcome, Prover, ProverResult, Verdict,
 };
+use crate::types::{Type, TypeEnv};
+use crate::unfold::{collect_pure_determinism_vcs, expr_calls_fn, UfDecl, UnfoldContext};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -227,6 +230,292 @@ fn wp_branch_body(body: &GclBody, post: &Expr, default_var: Option<&str>) -> Exp
     }
 }
 
+fn parse_smt_value_for_type(raw: &str, ty: &TypeExpr, program: &Program) -> Option<Value> {
+    match ty {
+        TypeExpr::Named(n) => match n.as_str() {
+            "Int" | "Integer" => raw.parse::<i64>().ok().map(Value::Int),
+            "Bool" | "Boolean" => match raw {
+                "true" => Some(Value::Bool(true)),
+                "false" => Some(Value::Bool(false)),
+                _ => None,
+            },
+            "String" | "Str" => {
+                let s = raw.strip_prefix('"')?.strip_suffix('"')?;
+                Some(Value::Str(s.replace("\"\"", "\"")))
+            }
+            "Float" | "Double" => {
+                if let Some((num, den)) = raw.split_once('/') {
+                    let n: f64 = num.parse().ok()?;
+                    let d: f64 = den.parse().ok()?;
+                    (d != 0.0).then_some(Value::Float(n / d))
+                } else {
+                    raw.parse::<f64>().ok().map(Value::Float)
+                }
+            }
+            other => {
+                let idx = raw.parse::<usize>().ok()?;
+                for item in &program.items {
+                    if let Item::TypeDecl(adt) = item {
+                        if adt.name == other && adt.variants.iter().all(|v| v.payload.is_empty()) {
+                            let v = adt.variants.get(idx)?;
+                            return Some(Value::AdtVariant {
+                                variant: v.name.clone(),
+                                fields: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+/// When a VC encodes recursive pure functions as SMT UFs with finite one-step defining axioms,
+/// `unsat` is sound (`PROVED`), whereas `sat` may be a spurious countermodel where the UF took
+/// arbitrary values past one unfolding step. Validate `sat` models against the real interpreter
+/// before accepting them as `REFUTED`.
+fn filter_spurious_uf_model(
+    program: &Program,
+    ontology: &OntologyRegistry,
+    params: &[Param],
+    vc: &Expr,
+    uses_uf: bool,
+    mut smt_res: ProverResult,
+) -> ProverResult {
+    if !uses_uf || smt_res.verdict != Verdict::Consistent {
+        return smt_res;
+    }
+    let model_map = parse_smt_model_map(&smt_res.stdout);
+    let mut env = BTreeMap::new();
+    for p in params {
+        let smt_name = sanitize_smt_ident(&p.name);
+        let Some(raw) = model_map.get(&smt_name).or_else(|| model_map.get(&p.name)) else {
+            smt_res.verdict = Verdict::Unknown;
+            smt_res.detail = "SMT countermodel incomplete under finite recursive unfolding".into();
+            return smt_res;
+        };
+        let Some(val) = parse_smt_value_for_type(raw, &p.ty, program) else {
+            smt_res.verdict = Verdict::Unknown;
+            smt_res.detail =
+                "SMT countermodel non-concrete under finite recursive unfolding".into();
+            return smt_res;
+        };
+        env.insert(p.name.clone(), val);
+    }
+    let mut interp = bounded_interpreter(program, ontology);
+    match interp.eval_expr(vc, &env) {
+        Ok(Value::Bool(false)) => smt_res,
+        Err(e) if !e.message.starts_with(crate::eval::CALL_DEPTH_EXCEEDED) => smt_res,
+        _ => {
+            smt_res.verdict = Verdict::Unknown;
+            smt_res.detail =
+                "SMT countermodel was spurious under finite recursive unfolding".into();
+            smt_res
+        }
+    }
+}
+
+fn type_to_type_expr(ty: &Type) -> Option<TypeExpr> {
+    match ty {
+        Type::Int => Some(TypeExpr::Named("Int".into())),
+        Type::Float => Some(TypeExpr::Named("Float".into())),
+        Type::Bool => Some(TypeExpr::Named("Bool".into())),
+        Type::Str => Some(TypeExpr::Named("String".into())),
+        Type::Unit => Some(TypeExpr::Named("Unit".into())),
+        Type::Concept(c) => Some(TypeExpr::Named(c.clone())),
+        Type::Adt(a) => Some(TypeExpr::Named(a.clone())),
+        Type::List(inner) => Some(TypeExpr::List(Box::new(type_to_type_expr(inner)?))),
+        Type::Map(k, v) => Some(TypeExpr::Map(
+            Box::new(type_to_type_expr(k)?),
+            Box::new(type_to_type_expr(v)?),
+        )),
+        Type::Fn(args, ret) => {
+            let mut rargs = Vec::with_capacity(args.len());
+            for a in args {
+                rargs.push(type_to_type_expr(a)?);
+            }
+            Some(TypeExpr::Fn(rargs, Box::new(type_to_type_expr(ret)?)))
+        }
+        Type::Var(_) => None,
+    }
+}
+
+/// Infers `do..od` state variable types for arbitrary initializer expressions using `TypeEnv`.
+fn infer_do_od_state_params(
+    type_env: &mut TypeEnv,
+    f: &FnDecl,
+    inits: &[(String, Expr)],
+    invariant: Option<&Expr>,
+    branches: &[GuardedBranch],
+) -> Vec<Param> {
+    let mut local = type_env.bindings.clone();
+    for p in &f.params {
+        if let Ok(pt) = type_env.resolve_type_expr(&p.ty, f.span) {
+            local.insert(p.name.clone(), pt);
+        }
+    }
+    let mut inferred = Vec::with_capacity(inits.len());
+    for (vname, iexpr) in inits {
+        let it = type_env
+            .infer_expr(iexpr, &mut local, f.span)
+            .unwrap_or_else(|_| {
+                f.params
+                    .iter()
+                    .find(|p| Expr::Var(p.name.clone()) == *iexpr)
+                    .and_then(|p| type_env.resolve_type_expr(&p.ty, f.span).ok())
+                    .unwrap_or(Type::Int)
+            });
+        local.insert(vname.clone(), it.clone());
+        inferred.push((vname.clone(), it));
+    }
+    // Unify any remaining type variables (e.g., empty list `[]`) against invariant, guards, and updates.
+    if let Some(inv_e) = invariant {
+        let _ = type_env.infer_expr(inv_e, &mut local, f.span);
+    }
+    for br in branches {
+        let _ = type_env.infer_expr(&br.guard, &mut local, f.span);
+        if let GclBody::Updates(ups) = &br.body {
+            for (v, ue) in ups {
+                if let (Some(vt), Ok(ut)) = (
+                    local.get(v).cloned(),
+                    type_env.infer_expr(ue, &mut local, f.span),
+                ) {
+                    let _ = type_env.unify(&ut, &vt, f.span);
+                }
+            }
+        }
+    }
+    inferred
+        .into_iter()
+        .map(|(name, ty)| {
+            let resolved = type_env.apply(&ty);
+            let texpr = type_to_type_expr(&resolved)
+                .unwrap_or_else(|| TypeExpr::Named("Int".into()));
+            Param { name, ty: texpr }
+        })
+        .collect()
+}
+
+/// Returns `true` if `f` is a verified terminating, pure, deterministic recursive function whose
+/// SMT UF declaration + one-step defining axiom can be soundly used in downstream VCs.
+fn qualify_verified_recursive_fn(
+    program: &Program,
+    ontology: &OntologyRegistry,
+    f: &FnDecl,
+    fn_obs: &[ProofObligation],
+    verified_recursive_fns: &BTreeSet<String>,
+    proved_lemmas: &[ProofDecl],
+    prover: Option<Prover>,
+) -> bool {
+    let Some(p) = prover else {
+        return false;
+    };
+    if f.variant.is_none() || !expr_calls_fn(&f.body, &f.name) {
+        return false;
+    }
+    if fn_obs.is_empty() || !fn_obs.iter().all(|o| matches!(o.status, Status::Proved { .. })) {
+        return false;
+    }
+    if f.params
+        .iter()
+        .any(|param| map_type_to_smt_opt(&param.ty, ontology, program).is_none())
+        || map_type_to_smt_opt(&f.ret_ty, ontology, program).is_none()
+    {
+        return false;
+    }
+    let Some(det_vcs) = collect_pure_determinism_vcs(f) else {
+        return false;
+    };
+
+    // Prove every totality & pairwise-disjointness VC for all `if..fi` blocks in `f.body`.
+    if !det_vcs.is_empty() {
+        let det_ctx = UnfoldContext {
+            enclosing_fn: None,
+            recursive_ufs: verified_recursive_fns,
+        };
+        let mut all_ufs: Vec<UfDecl> = Vec::new();
+        let mut seen_ufs = BTreeSet::new();
+        let mut refutations = Vec::with_capacity(det_vcs.len());
+        for vc in &det_vcs {
+            let Some((smt_expr, ufs)) = vc_to_smt_with_context(program, ontology, vc, &det_ctx)
+            else {
+                return false;
+            };
+            for uf in ufs {
+                if seen_ufs.insert(uf.name.clone()) {
+                    all_ufs.push(uf);
+                }
+            }
+            refutations.push(format!("(not {})", smt_expr));
+        }
+        let Some(header) = emit_vc_smt2_header_with_ufs(
+            program,
+            ontology,
+            &f.params,
+            false,
+            proved_lemmas,
+            &all_ufs,
+        ) else {
+            return false;
+        };
+        if refutations.len() == 1 {
+            let script = format!("{}(assert {})\n(check-sat)\n", header, refutations[0]);
+            if run_smt_prover(p, &script).verdict != Verdict::Inconsistent {
+                return false;
+            }
+        } else {
+            let Some((_, verdicts)) =
+                run_smt_incremental_batch_with_prover(p, &header, &refutations)
+            else {
+                return false;
+            };
+            if !verdicts.iter().all(|&v| v == Verdict::Inconsistent) {
+                return false;
+            }
+        }
+    }
+
+    // Smoke-check that `f`'s one-step defining axiom encodes cleanly to SMT.
+    let mut test_ufs = verified_recursive_fns.clone();
+    test_ufs.insert(f.name.clone());
+    let test_ctx = UnfoldContext {
+        enclosing_fn: None,
+        recursive_ufs: &test_ufs,
+    };
+    let sample_call = Expr::Call {
+        func: f.name.clone(),
+        args: f.params.iter().map(|pm| Expr::Var(pm.name.clone())).collect(),
+    };
+    let probe_vc = Expr::Binary {
+        op: BinOp::Eq,
+        left: Box::new(sample_call.clone()),
+        right: Box::new(sample_call),
+    };
+    vc_to_smt_with_context(program, ontology, &probe_vc, &test_ctx).is_some()
+}
+
+fn format_vc_desc(vc: &Expr) -> String {
+    if let Expr::Binary {
+        op: BinOp::Implies,
+        left,
+        right,
+    } = vc
+    {
+        if let Expr::LetIn { name, value, body } = right.as_ref() {
+            if name == "result" && **body == Expr::Bool(true) {
+                return format!(
+                    "({} => terminates({}))",
+                    format_expr_concise(left),
+                    format_expr_concise(value)
+                );
+            }
+        }
+    }
+    format_expr_concise(vc)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_vc_obligation(
     program: &Program,
@@ -238,6 +527,7 @@ fn build_vc_obligation(
     vc: &Expr,
     include_axioms: bool,
     proved_lemmas: &[ProofDecl],
+    unfold_ctx: &UnfoldContext<'_>,
     prover: Option<Prover>,
 ) -> ProofObligation {
     let (bounded_ok, ce, samples) =
@@ -251,18 +541,24 @@ fn build_vc_obligation(
         }
     }
 
-    let smt2_script = emit_vc_smt2(
+    let emitted = emit_vc_smt2_with_context(
         program,
         ontology,
         &all_params,
         vc,
         include_axioms,
         proved_lemmas,
+        unfold_ctx,
     );
+    let (smt2_script, uses_uf) = match emitted {
+        Some((script, uses_uf)) => (Some(script), uses_uf),
+        None => (None, false),
+    };
     let smt_res = if let Some(p) = prover {
-        smt2_script
-            .as_ref()
-            .map(|script| attach_model(run_smt_prover(p, script), script))
+        smt2_script.as_ref().map(|script| {
+            let res = attach_model(run_smt_prover(p, script), script);
+            filter_spurious_uf_model(program, ontology, &all_params, vc, uses_uf, res)
+        })
     } else {
         None
     };
@@ -283,7 +579,7 @@ fn build_vc_obligation(
     ProofObligation {
         fn_name: fn_name.to_string(),
         kind,
-        formula_desc: format_expr_concise(vc),
+        formula_desc: format_vc_desc(vc),
         status,
         verified,
         counterexample,
@@ -303,6 +599,7 @@ fn build_vc_obligations_batch(
     specs: Vec<(ObligationKind, Vec<Param>, Expr)>,
     include_axioms: bool,
     proved_lemmas: &[ProofDecl],
+    unfold_ctx: &UnfoldContext<'_>,
     prover: Option<Prover>,
 ) -> Vec<ProofObligation> {
     let Some(p) = prover else {
@@ -319,6 +616,7 @@ fn build_vc_obligations_batch(
                     &vc,
                     include_axioms,
                     proved_lemmas,
+                    unfold_ctx,
                     None,
                 )
             })
@@ -338,6 +636,7 @@ fn build_vc_obligations_batch(
                     &vc,
                     include_axioms,
                     proved_lemmas,
+                    unfold_ctx,
                     Some(p),
                 )
             })
@@ -359,17 +658,36 @@ fn build_vc_obligations_batch(
         }
     }
 
-    let header_opt = emit_vc_smt2_header(
-        program,
-        ontology,
-        &union_params,
-        include_axioms,
-        proved_lemmas,
-    );
-    let refutations_opt: Option<Vec<String>> = specs
+    let encoded_opt: Option<Vec<(String, Vec<UfDecl>)>> = specs
         .iter()
-        .map(|(_, _, vc)| vc_to_smt(program, ontology, vc).map(|s| format!("(not {})", s)))
+        .map(|(_, _, vc)| vc_to_smt_with_context(program, ontology, vc, unfold_ctx))
         .collect();
+
+    let (header_opt, refutations_opt) = match encoded_opt {
+        Some(encoded) => {
+            let mut union_ufs = Vec::new();
+            let mut seen_ufs = BTreeSet::new();
+            let mut refutations = Vec::with_capacity(encoded.len());
+            for (s, ufs) in encoded {
+                for uf in ufs {
+                    if seen_ufs.insert(uf.name.clone()) {
+                        union_ufs.push(uf);
+                    }
+                }
+                refutations.push(format!("(not {})", s));
+            }
+            let header = emit_vc_smt2_header_with_ufs(
+                program,
+                ontology,
+                &union_params,
+                include_axioms,
+                proved_lemmas,
+                &union_ufs,
+            );
+            (header, Some(refutations))
+        }
+        None => (None, None),
+    };
 
     let batch_smt = match (header_opt, refutations_opt) {
         (Some(header), Some(refutations)) => {
@@ -392,6 +710,7 @@ fn build_vc_obligations_batch(
                     &vc,
                     include_axioms,
                     proved_lemmas,
+                    unfold_ctx,
                     Some(p),
                 )
             })
@@ -413,14 +732,19 @@ fn build_vc_obligations_batch(
                 }
             }
 
-            let smt2_script = emit_vc_smt2(
+            let emitted = emit_vc_smt2_with_context(
                 program,
                 ontology,
                 &all_params,
                 &vc,
                 include_axioms,
                 proved_lemmas,
+                unfold_ctx,
             );
+            let (smt2_script, uses_uf) = match emitted {
+                Some((script, uses_uf)) => (Some(script), uses_uf),
+                None => (None, false),
+            };
             let smt_res = ProverResult {
                 prover: prover_name.clone(),
                 verdict,
@@ -437,6 +761,8 @@ fn build_vc_obligations_batch(
                 Some(script) => attach_model(smt_res, script),
                 None => smt_res,
             };
+            let smt_res =
+                filter_spurious_uf_model(program, ontology, &all_params, &vc, uses_uf, smt_res);
             let agr = evaluate_vc_agreement(bounded_ok, smt_res.verdict);
             let status = decide_status_sampled(ce.clone(), samples, Some(&smt_res));
             let verified = matches!(status, Status::Proved { .. } | Status::BoundedOnly { .. });
@@ -448,7 +774,7 @@ fn build_vc_obligations_batch(
             ProofObligation {
                 fn_name: fn_name.to_string(),
                 kind,
-                formula_desc: format_expr_concise(&vc),
+                formula_desc: format_vc_desc(&vc),
                 status,
                 verified,
                 counterexample,
@@ -490,6 +816,29 @@ fn verify_program_inner(
     ontology: &OntologyRegistry,
     prover: Option<Prover>,
 ) -> Vec<ProofObligation> {
+    // Bounded sampling of recursive functions drives the interpreter up to MAX_CALL_DEPTH (64),
+    // which can exceed a 2 MiB test thread stack in debug/coverage builds.
+    let has_recursion = program
+        .items
+        .iter()
+        .any(|i| matches!(i, Item::FnDecl(f) if expr_calls_fn(&f.body, &f.name)));
+    if has_recursion {
+        return std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(32 << 20)
+                .spawn_scoped(s, || verify_program_body(program, ontology, prover))
+                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .unwrap_or_else(|_| verify_program_body(program, ontology, prover))
+        });
+    }
+    verify_program_body(program, ontology, prover)
+}
+
+fn verify_program_body(
+    program: &Program,
+    ontology: &OntologyRegistry,
+    prover: Option<Prover>,
+) -> Vec<ProofObligation> {
     let mut obligations = Vec::new();
     let mut specs = BTreeMap::new();
     for item in &program.items {
@@ -497,6 +846,9 @@ fn verify_program_inner(
             specs.insert(sp.name.clone(), sp.clone());
         }
     }
+
+    let mut type_env = TypeEnv::new(ontology.clone());
+    let _ = type_env.check_program(program);
 
     let has_axioms = program.items.iter().any(|i| matches!(i, Item::Axiom(_)));
     let axioms_consistent = if let Some(p) = prover.filter(|_| has_axioms) {
@@ -506,6 +858,7 @@ fn verify_program_inner(
         true
     };
     let mut proved_lemmas: Vec<ProofDecl> = Vec::new();
+    let mut verified_recursive_fns: BTreeSet<String> = BTreeSet::new();
 
     for item in &program.items {
         match item {
@@ -514,6 +867,10 @@ fn verify_program_inner(
                 let body = pr.body.clone().unwrap_or(Expr::Bool(true));
                 let ens = pr.ensures.clone();
                 let vc = implies(conj(req, body), ens);
+                let proof_ctx = UnfoldContext {
+                    enclosing_fn: None,
+                    recursive_ufs: &verified_recursive_fns,
+                };
                 let ob = build_vc_obligation(
                     program,
                     ontology,
@@ -524,6 +881,7 @@ fn verify_program_inner(
                     &vc,
                     axioms_consistent,
                     &proved_lemmas,
+                    &proof_ctx,
                     prover,
                 );
                 if matches!(ob.status, Status::Proved { .. }) {
@@ -534,6 +892,11 @@ fn verify_program_inner(
             Item::FnDecl(f) => {
                 let pre = f.requires.clone().unwrap_or(Expr::Bool(true));
                 let post = f.ensures.clone().unwrap_or(Expr::Bool(true));
+                let fn_start_idx = obligations.len();
+                let fn_ctx = UnfoldContext {
+                    enclosing_fn: Some(f.name.as_str()),
+                    recursive_ufs: &verified_recursive_fns,
+                };
 
                 // 1. Refinement Calculus Obligations (`fn` refines `spec`)
                 if let Some(spec_name) = &f.refines {
@@ -565,6 +928,7 @@ fn verify_program_inner(
                             &vc_pre,
                             false,
                             &proved_lemmas,
+                            &fn_ctx,
                             prover,
                         ));
 
@@ -577,20 +941,31 @@ fn verify_program_inner(
                             ty: f.ret_ty.clone(),
                         });
                         let vc_post_formula = implies(conj(pre.clone(), post.clone()), spec_ens.clone());
-                        let smt2_script = emit_vc_smt2(
+                        let emitted = emit_vc_smt2_with_context(
                             program,
                             ontology,
                             &post_params,
                             &vc_post_formula,
                             false,
                             &proved_lemmas,
+                            &fn_ctx,
                         );
+                        let (smt2_script, uses_uf) = match emitted {
+                            Some((script, uses_uf)) => (Some(script), uses_uf),
+                            None => (None, false),
+                        };
                         let smt_res = if let Some(p) = prover {
-                            smt2_script
-                                .as_ref()
-                                .map(|script| {
-                                    attach_model(run_smt_prover(p, script), script)
-                                })
+                            smt2_script.as_ref().map(|script| {
+                                let res = attach_model(run_smt_prover(p, script), script);
+                                filter_spurious_uf_model(
+                                    program,
+                                    ontology,
+                                    &post_params,
+                                    &vc_post_formula,
+                                    uses_uf,
+                                    res,
+                                )
+                            })
                         } else {
                             None
                         };
@@ -642,8 +1017,19 @@ fn verify_program_inner(
                         batch_specs.push((ObligationKind::IfFiGuardTotality, Vec::new(), vc_totality));
 
                         // Obligation B: Each branch satisfies Post: (Pre ∧ Gi) => wp(Si, Post)
+                        // When a recursive function declares `variant` without `ensures`, keep the
+                        // recursive expression under `let result = e in true` so termination is still checked.
                         for (idx, br) in branches.iter().enumerate() {
-                            let wp_s = wp_branch_body(&br.body, &post, None);
+                            let wp_s = match (&br.body, &f.ensures, &f.variant) {
+                                (GclBody::Expr(e), None, Some(_)) if expr_calls_fn(e, &f.name) => {
+                                    Expr::LetIn {
+                                        name: "result".into(),
+                                        value: Box::new(e.clone()),
+                                        body: Box::new(Expr::Bool(true)),
+                                    }
+                                }
+                                _ => wp_branch_body(&br.body, &post, None),
+                            };
                             let vc_br = implies(conj(pre.clone(), br.guard.clone()), wp_s);
                             batch_specs.push((
                                 ObligationKind::IfFiBranchPostcondition(idx),
@@ -659,6 +1045,7 @@ fn verify_program_inner(
                             batch_specs,
                             false,
                             &proved_lemmas,
+                            &fn_ctx,
                             prover,
                         ));
                     }
@@ -675,20 +1062,16 @@ fn verify_program_inner(
                             .unwrap_or(Expr::Bool(true));
 
                         let mut init_map = BTreeMap::new();
-                        let mut state_params = Vec::new();
                         for (vname, iexpr) in inits {
                             init_map.insert(vname.clone(), iexpr.clone());
-                            let sty = f
-                                .params
-                                .iter()
-                                .find(|p| Expr::Var(p.name.clone()) == *iexpr)
-                                .map(|p| p.ty.clone())
-                                .unwrap_or(TypeExpr::Named("Int".into()));
-                            state_params.push(Param {
-                                name: vname.clone(),
-                                ty: sty,
-                            });
                         }
+                        let state_params = infer_do_od_state_params(
+                            &mut type_env,
+                            f,
+                            inits,
+                            invariant.as_deref(),
+                            branches,
+                        );
 
                         let mut batch_specs = Vec::new();
 
@@ -763,29 +1146,52 @@ fn verify_program_inner(
                             batch_specs,
                             false,
                             &proved_lemmas,
+                            &fn_ctx,
                             prover,
                         ));
                     }
                     _ => {
-                        if f.requires.is_some() || f.ensures.is_some() {
+                        if f.requires.is_some() || f.ensures.is_some() || f.variant.is_some() {
                             let (ok, ce, samples) =
                                 check_refinement_execution(program, ontology, f, &post);
-                            let mut map = BTreeMap::new();
-                            map.insert("result".to_string(), f.body.clone());
-                            let vc_direct = implies(pre.clone(), subst_expr(&post, &map));
-                            let smt2_script = emit_vc_smt2(
+                            let vc_direct = if f.ensures.is_none() && f.variant.is_some() {
+                                implies(
+                                    pre.clone(),
+                                    Expr::LetIn {
+                                        name: "result".into(),
+                                        value: Box::new(f.body.clone()),
+                                        body: Box::new(Expr::Bool(true)),
+                                    },
+                                )
+                            } else {
+                                let mut map = BTreeMap::new();
+                                map.insert("result".to_string(), f.body.clone());
+                                implies(pre.clone(), subst_expr(&post, &map))
+                            };
+                            let emitted = emit_vc_smt2_with_context(
                                 program,
                                 ontology,
                                 &f.params,
                                 &vc_direct,
                                 axioms_consistent,
                                 &proved_lemmas,
+                                &fn_ctx,
                             );
+                            let (smt2_script, uses_uf) = match emitted {
+                                Some((script, uses_uf)) => (Some(script), uses_uf),
+                                None => (None, false),
+                            };
                             let smt_res = if let Some(p) = prover {
-                                smt2_script
-                                    .as_ref()
-                                    .map(|script| {
-                                    attach_model(run_smt_prover(p, script), script)
+                                smt2_script.as_ref().map(|script| {
+                                    let res = attach_model(run_smt_prover(p, script), script);
+                                    filter_spurious_uf_model(
+                                        program,
+                                        ontology,
+                                        &f.params,
+                                        &vc_direct,
+                                        uses_uf,
+                                        res,
+                                    )
                                 })
                             } else {
                                 None
@@ -824,6 +1230,18 @@ fn verify_program_inner(
                             });
                         }
                     }
+                }
+
+                if qualify_verified_recursive_fn(
+                    program,
+                    ontology,
+                    f,
+                    &obligations[fn_start_idx..],
+                    &verified_recursive_fns,
+                    &proved_lemmas,
+                    prover,
+                ) {
+                    verified_recursive_fns.insert(f.name.clone());
                 }
             }
             _ => {}
