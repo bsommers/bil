@@ -90,6 +90,7 @@ pub fn unfold_user_calls_with_context(
         seen_top_axioms: BTreeSet::new(),
         bound_vars: BTreeSet::new(),
         in_uf_def: false,
+        enclosing_ret_ty: None,
     };
     for item in &program.items {
         match item {
@@ -117,6 +118,7 @@ pub fn unfold_user_calls_with_context(
                 .map(|p| (p.name.clone(), Expr::Var(p.name.clone())))
                 .collect();
             u.stack.push((f.name.as_str(), id_map));
+            u.enclosing_ret_ty = Some(&f.ret_ty);
         }
     }
     let p = u.go(vc, None)?;
@@ -198,45 +200,123 @@ pub fn expr_calls_fn(expr: &Expr, name: &str) -> bool {
     }
 }
 
+/// Returns `true` if `expr` contains any function call (user or builtin).
+pub fn expr_contains_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. } => true,
+        Expr::Unary { expr: inner, .. } => expr_contains_call(inner),
+        Expr::Binary { left, right, .. } => expr_contains_call(left) || expr_contains_call(right),
+        Expr::Quantifier { domain, body, .. } => {
+            expr_contains_call(domain) || expr_contains_call(body)
+        }
+        Expr::IfFi { branches } => branches.iter().any(|b| {
+            expr_contains_call(&b.guard)
+                || match &b.body {
+                    GclBody::Expr(e) => expr_contains_call(e),
+                    GclBody::Updates(ups) => ups.iter().any(|(_, ue)| expr_contains_call(ue)),
+                    GclBody::Skip | GclBody::Abort => false,
+                }
+        }),
+        Expr::DoOd {
+            inits,
+            invariant,
+            variant,
+            branches,
+            then_expr,
+        } => {
+            inits.iter().any(|(_, e)| expr_contains_call(e))
+                || invariant.as_deref().is_some_and(expr_contains_call)
+                || variant.as_deref().is_some_and(expr_contains_call)
+                || branches.iter().any(|b| {
+                    expr_contains_call(&b.guard)
+                        || match &b.body {
+                            GclBody::Expr(e) => expr_contains_call(e),
+                            GclBody::Updates(ups) => {
+                                ups.iter().any(|(_, ue)| expr_contains_call(ue))
+                            }
+                            GclBody::Skip | GclBody::Abort => false,
+                        }
+                })
+                || expr_contains_call(then_expr)
+        }
+        Expr::Match { scrutinee, arms } => {
+            expr_contains_call(scrutinee) || arms.iter().any(|a| expr_contains_call(&a.body))
+        }
+        Expr::RecordInit { fields, .. } => fields.iter().any(|(_, e)| expr_contains_call(e)),
+        Expr::RecordWith { base, updates } => {
+            expr_contains_call(base) || updates.iter().any(|(_, e)| expr_contains_call(e))
+        }
+        Expr::FieldAccess { base, .. } => expr_contains_call(base),
+        Expr::List(items) => items.iter().any(expr_contains_call),
+        Expr::LetIn { value, body, .. } => expr_contains_call(value) || expr_contains_call(body),
+        _ => false,
+    }
+}
+
 /// Checks whether a function body is pure & deterministic in shape and collects all SMT VCs
 /// required to prove that every `if..fi` in `f`'s body is total and pairwise disjoint under
 /// `f.requires` (so its one-step defining axiom is guaranteed consistent).
-/// Returns `None` if `f.body` contains impure or non-deterministic-shape constructs (`do..od`,
-/// `match`, `abort`, `skip`, updates, records, lists, or non-complementary nested `if..fi`).
-pub fn collect_pure_determinism_vcs(f: &FnDecl) -> Option<Vec<Expr>> {
+/// Returns `None` if `f.body` contains impure/nondeterministic constructs, calls to functions
+/// outside `BuiltinFn ∪ {f.name} ∪ allowed_callees`, or unused `let` bindings.
+pub fn collect_pure_determinism_vcs(
+    f: &FnDecl,
+    allowed_callees: &BTreeSet<String>,
+) -> Option<Vec<Expr>> {
     let pre = f.requires.clone().unwrap_or(Expr::Bool(true));
     let mut vcs = Vec::new();
-    check_pure_body_shape(&f.body, &pre, true, &mut vcs)?;
+    check_pure_body_shape(&f.body, &f.name, allowed_callees, &pre, true, &mut vcs)?;
     Some(vcs)
 }
 
 fn check_pure_body_shape(
     expr: &Expr,
+    self_name: &str,
+    allowed_callees: &BTreeSet<String>,
     path_cond: &Expr,
     allow_multi_if: bool,
     vcs: &mut Vec<Expr>,
 ) -> Option<()> {
     match expr {
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Var(_) => Some(()),
-        Expr::Unary { expr: inner, .. } => check_pure_body_shape(inner, path_cond, false, vcs),
+        Expr::Unary { expr: inner, .. } => {
+            check_pure_body_shape(inner, self_name, allowed_callees, path_cond, false, vcs)
+        }
         Expr::Binary { op, left, right } => {
             if matches!(op, BinOp::Range | BinOp::RangeInc | BinOp::In | BinOp::Pipe) {
                 return None;
             }
-            check_pure_body_shape(left, path_cond, false, vcs)?;
-            check_pure_body_shape(right, path_cond, false, vcs)
+            check_pure_body_shape(left, self_name, allowed_callees, path_cond, false, vcs)?;
+            check_pure_body_shape(right, self_name, allowed_callees, path_cond, false, vcs)
         }
-        Expr::FieldAccess { base, .. } => check_pure_body_shape(base, path_cond, false, vcs),
-        Expr::Call { args, .. } => {
+        Expr::FieldAccess { base, .. } => {
+            check_pure_body_shape(base, self_name, allowed_callees, path_cond, false, vcs)
+        }
+        Expr::Call { func, args } => {
+            if BuiltinFn::from_name(func).is_none()
+                && func != self_name
+                && !allowed_callees.contains(func)
+            {
+                return None;
+            }
             for a in args {
-                check_pure_body_shape(a, path_cond, false, vcs)?;
+                check_pure_body_shape(a, self_name, allowed_callees, path_cond, false, vcs)?;
             }
             Some(())
         }
         Expr::LetIn { name, value, body } => {
-            check_pure_body_shape(value, path_cond, false, vcs)?;
+            if !free_vars(body).contains(name) {
+                return None;
+            }
+            check_pure_body_shape(value, self_name, allowed_callees, path_cond, false, vcs)?;
             let mut inner_vcs = Vec::new();
-            check_pure_body_shape(body, path_cond, allow_multi_if, &mut inner_vcs)?;
+            check_pure_body_shape(
+                body,
+                self_name,
+                allowed_callees,
+                path_cond,
+                allow_multi_if,
+                &mut inner_vcs,
+            )?;
             for vc in inner_vcs {
                 vcs.push(Expr::LetIn {
                     name: name.clone(),
@@ -265,10 +345,26 @@ fn check_pure_body_shape(
                 if !complementary {
                     return None;
                 }
-                check_pure_body_shape(&then_b.guard, path_cond, false, vcs)?;
-                check_pure_body_shape(a, &conj(path_cond.clone(), then_b.guard.clone()), false, vcs)?;
+                check_pure_body_shape(
+                    &then_b.guard,
+                    self_name,
+                    allowed_callees,
+                    path_cond,
+                    false,
+                    vcs,
+                )?;
+                check_pure_body_shape(
+                    a,
+                    self_name,
+                    allowed_callees,
+                    &conj(path_cond.clone(), then_b.guard.clone()),
+                    false,
+                    vcs,
+                )?;
                 return check_pure_body_shape(
                     b,
+                    self_name,
+                    allowed_callees,
                     &conj(path_cond.clone(), else_b.guard.clone()),
                     false,
                     vcs,
@@ -277,7 +373,14 @@ fn check_pure_body_shape(
 
             let mut any_guard = Expr::Bool(false);
             for br in branches {
-                check_pure_body_shape(&br.guard, path_cond, false, vcs)?;
+                check_pure_body_shape(
+                    &br.guard,
+                    self_name,
+                    allowed_callees,
+                    path_cond,
+                    false,
+                    vcs,
+                )?;
                 any_guard = disj(any_guard, br.guard.clone());
             }
             vcs.push(implies(path_cond.clone(), any_guard));
@@ -291,7 +394,14 @@ fn check_pure_body_shape(
                 match &br.body {
                     GclBody::Expr(e) => {
                         let branch_pc = conj(path_cond.clone(), br.guard.clone());
-                        check_pure_body_shape(e, &branch_pc, true, vcs)?;
+                        check_pure_body_shape(
+                            e,
+                            self_name,
+                            allowed_callees,
+                            &branch_pc,
+                            true,
+                            vcs,
+                        )?;
                     }
                     GclBody::Abort | GclBody::Skip | GclBody::Updates(_) => return None,
                 }
@@ -333,6 +443,7 @@ struct Unfolder<'a> {
     seen_top_axioms: BTreeSet<String>,
     bound_vars: BTreeSet<String>,
     in_uf_def: bool,
+    enclosing_ret_ty: Option<&'a TypeExpr>,
 }
 
 impl<'a> Unfolder<'a> {
@@ -383,7 +494,12 @@ impl<'a> Unfolder<'a> {
                 })
             }
             Expr::LetIn { name, value, body } => {
-                let v = self.go(value, None)?;
+                let val_ty = if name == "result" && **body == Expr::Bool(true) {
+                    self.enclosing_ret_ty
+                } else {
+                    None
+                };
+                let v = self.go(value, val_ty)?;
                 let had_var = !self.bound_vars.insert(name.clone());
                 let b = self.go(body, ty);
                 if !had_var {
@@ -586,6 +702,7 @@ impl<'a> Unfolder<'a> {
         if !can_hoist || self.seen_top_axioms.insert(def_key) {
             let map = param_map(f.params.iter().map(|p| &p.name), args);
             let prev_in_uf_def = self.in_uf_def;
+            let fresh_before = self.fresh.len();
             self.in_uf_def = true;
             self.stack.push((f.name.as_str(), map.clone()));
 
@@ -596,6 +713,10 @@ impl<'a> Unfolder<'a> {
             let mut post_ok = true;
             for c in post {
                 if let Some(p) = self.go(&c, None) {
+                    if p.safe != Expr::Bool(true) {
+                        post_ok = false;
+                        break;
+                    }
                     exit = conj(exit, conj(p.assume, p.value));
                 } else {
                     post_ok = false;
@@ -607,7 +728,7 @@ impl<'a> Unfolder<'a> {
             self.in_uf_def = prev_in_uf_def;
 
             let def_ax = def_ax?;
-            if !post_ok {
+            if !post_ok || self.fresh.len() != fresh_before {
                 return None;
             }
             let full_ax = implies(entry, conj(def_ax, exit));
@@ -631,6 +752,9 @@ impl<'a> Unfolder<'a> {
                 let mut acc = Expr::Bool(true);
                 for br in branches {
                     let g = self.go(&br.guard, None)?;
+                    if g.safe != Expr::Bool(true) {
+                        return None;
+                    }
                     let b_ax = match &br.body {
                         GclBody::Expr(e) => self.defining_axiom_for(lhs, e)?,
                         GclBody::Abort | GclBody::Skip | GclBody::Updates(_) => return None,
@@ -641,6 +765,9 @@ impl<'a> Unfolder<'a> {
             }
             Expr::LetIn { name, value, body } => {
                 let v = self.go(value, None)?;
+                if v.safe != Expr::Bool(true) {
+                    return None;
+                }
                 let had_var = !self.bound_vars.insert(name.clone());
                 let b_ax = self.defining_axiom_for(lhs, body);
                 if !had_var {
@@ -658,6 +785,9 @@ impl<'a> Unfolder<'a> {
             }
             other => {
                 let p = self.go(other, None)?;
+                if p.safe != Expr::Bool(true) {
+                    return None;
+                }
                 Some(conj(p.assume, bin(BinOp::Eq, lhs.clone(), p.value)))
             }
         }

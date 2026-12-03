@@ -9,7 +9,9 @@ use crate::smt::{
     vc_to_smt_with_context, AgreementOutcome, Prover, ProverResult, Verdict,
 };
 use crate::types::{Type, TypeEnv};
-use crate::unfold::{collect_pure_determinism_vcs, expr_calls_fn, UfDecl, UnfoldContext};
+use crate::unfold::{
+    collect_pure_determinism_vcs, expr_calls_fn, expr_contains_call, UfDecl, UnfoldContext,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -149,9 +151,14 @@ pub struct ProofObligation {
 
 /// Peels top-level `let x = v in body` bindings by substituting `x := v` into `body`,
 /// allowing structural GCL obligations (`if..fi`, `do..od`) inside `let` bindings to be verified.
+/// Stops if `x` is unused in `body` or `v` contains a call (so call-site `requires`/termination
+/// checks on `v` are never dropped or pushed past branch guards).
 fn peel_let_bindings(expr: &Expr) -> Expr {
     match expr {
         Expr::LetIn { name, value, body } => {
+            if !free_vars(body).contains(name) || expr_contains_call(value) {
+                return expr.clone();
+            }
             let mut map = BTreeMap::new();
             map.insert(name.clone(), (**value).clone());
             let substituted = subst_expr(body, &map);
@@ -425,7 +432,7 @@ fn qualify_verified_recursive_fn(
     {
         return false;
     }
-    let Some(det_vcs) = collect_pure_determinism_vcs(f) else {
+    let Some(det_vcs) = collect_pure_determinism_vcs(f, verified_recursive_fns) else {
         return false;
     };
 
@@ -1017,17 +1024,16 @@ fn verify_program_body(
                         batch_specs.push((ObligationKind::IfFiGuardTotality, Vec::new(), vc_totality));
 
                         // Obligation B: Each branch satisfies Post: (Pre ∧ Gi) => wp(Si, Post)
-                        // When a recursive function declares `variant` without `ensures`, keep the
-                        // recursive expression under `let result = e in true` so termination is still checked.
+                        // When a function declares `variant` without `ensures`, keep EVERY
+                        // branch expression under `let result = e in true` so both recursive
+                        // termination and callee `requires`/totality are checked on all branches.
                         for (idx, br) in branches.iter().enumerate() {
                             let wp_s = match (&br.body, &f.ensures, &f.variant) {
-                                (GclBody::Expr(e), None, Some(_)) if expr_calls_fn(e, &f.name) => {
-                                    Expr::LetIn {
-                                        name: "result".into(),
-                                        value: Box::new(e.clone()),
-                                        body: Box::new(Expr::Bool(true)),
-                                    }
-                                }
+                                (GclBody::Expr(e), None, Some(_)) => Expr::LetIn {
+                                    name: "result".into(),
+                                    value: Box::new(e.clone()),
+                                    body: Box::new(Expr::Bool(true)),
+                                },
                                 _ => wp_branch_body(&br.body, &post, None),
                             };
                             let vc_br = implies(conj(pre.clone(), br.guard.clone()), wp_s);

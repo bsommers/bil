@@ -946,3 +946,132 @@ fn do_od_recursive_invariant_soundness_rejects_broken_invariants_variants_and_no
         }
     }
 }
+
+#[test]
+fn recursive_uf_qualification_rejects_nondet_helper_failing_base_helper_and_unused_let_divergence() {
+    use bil::wp::{ObligationKind, Status};
+
+    let src = r#"
+        // Case 1: recursive fn with disjoint guards calling a nondeterministic helper `nd`
+        fn nd(x: Int) -> Int =
+          if true -> 1
+          [] true -> 2
+          fi
+
+        fn rec_calling_nd(n: Int) -> Int
+          variant max(0, n)
+        =
+          if n <= 0 -> nd(0)
+          [] n > 0  -> rec_calling_nd(n - 1)
+          fi
+
+        fn caller_of_rec_nd(k: Int) -> Bool
+          requires k >= 0
+          ensures  result == true
+        =
+          rec_calling_nd(k) == rec_calling_nd(k)
+
+        // Case 2: variant-only recursive fn whose base branch calls a helper with `requires false`
+        fn bad_helper(x: Int) -> Int
+          requires false
+        = x
+
+        fn rec_with_bad_base(n: Int) -> Int
+          variant max(0, n)
+        =
+          if n <= 0 -> bad_helper(n)
+          [] n > 0  -> rec_with_bad_base(n - 1)
+          fi
+
+        fn caller_of_bad_base(k: Int) -> Int
+          requires k >= 0
+          ensures  result == rec_with_bad_base(k)
+        =
+          do x = k
+            invariant x >= 0 && rec_with_bad_base(x) == rec_with_bad_base(k)
+            variant   x
+          :
+            x > 0 -> x := x - 1
+          od
+          then x
+
+        // Case 3: unused `let` binding wrapping an `if..fi` with a diverging recursive call
+        fn sneaky_div(n: Int) -> Int
+          variant max(0, n)
+        =
+          let unused = sneaky_div(n) in
+          if n <= 0 -> 0
+          [] n > 0  -> 1
+          fi
+
+        fn caller_of_sneaky_div(k: Int) -> Bool
+          requires k >= 0
+          ensures  result == true
+        =
+          sneaky_div(k) == sneaky_div(k)
+    "#;
+
+    let obs = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || verify_source(src).expect("should typecheck"))
+        .unwrap()
+        .join()
+        .unwrap();
+
+    // Case 1: `rec_calling_nd` must NOT qualify as a deterministic UF; `caller_of_rec_nd`
+    // claiming `rec_calling_nd(k) == rec_calling_nd(k)` must be REFUTED (not PROVED).
+    let c1 = obs
+        .iter()
+        .find(|o| o.fn_name == "caller_of_rec_nd")
+        .expect("missing caller_of_rec_nd");
+    assert!(
+        matches!(c1.status, Status::Refuted { .. }),
+        "caller_of_rec_nd must be REFUTED (not proved via UF), got {:?}",
+        c1.status
+    );
+
+    // Case 2: `rec_with_bad_base` branch #0 must be REFUTED because `bad_helper` has `requires false`,
+    // and `caller_of_bad_base` must NOT prove its loop initialization via UF.
+    let b0 = obs
+        .iter()
+        .find(|o| {
+            o.fn_name == "rec_with_bad_base"
+                && o.kind == ObligationKind::IfFiBranchPostcondition(0)
+        })
+        .expect("missing rec_with_bad_base branch 0");
+    assert!(
+        matches!(b0.status, Status::Refuted { .. }),
+        "rec_with_bad_base base branch must be REFUTED, got {:?}",
+        b0.status
+    );
+    let c2_init = obs
+        .iter()
+        .find(|o| o.fn_name == "caller_of_bad_base" && o.kind == ObligationKind::DoOdInitialization)
+        .expect("missing caller_of_bad_base init");
+    assert!(
+        !matches!(c2_init.status, Status::Proved { .. }),
+        "caller_of_bad_base init must NOT be PROVED, got {:?}",
+        c2_init.status
+    );
+
+    // Case 3: `sneaky_div` must be REFUTED (diverging call in unused `let` must not be peeled away),
+    // and `caller_of_sneaky_div` must NOT be PROVED.
+    assert!(
+        obs.iter()
+            .any(|o| o.fn_name == "sneaky_div" && matches!(o.status, Status::Refuted { .. })),
+        "sneaky_div must be REFUTED, got {:?}",
+        obs.iter()
+            .filter(|o| o.fn_name == "sneaky_div")
+            .map(|o| &o.status)
+            .collect::<Vec<_>>()
+    );
+    let c3 = obs
+        .iter()
+        .find(|o| o.fn_name == "caller_of_sneaky_div")
+        .expect("missing caller_of_sneaky_div");
+    assert!(
+        !matches!(c3.status, Status::Proved { .. }),
+        "caller_of_sneaky_div must NOT be PROVED, got {:?}",
+        c3.status
+    );
+}

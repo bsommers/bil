@@ -11,8 +11,8 @@
 === Level 2: VIR (Verification & Guarded Transition IR — Spec / Proof / Exec) ===
   [ghost(spec)] spec gcd_spec -> Int
   [ghost(proof)] fn `gcd_val` :: if..fi Guard Totality (BB = ∨ Gi) [BOUNDED (81 samples)] => (true => (((((u <= 0) || (v <= 0)) || (((u > 0) && (v > 0)) && (u == v))) || (((u > 0) && (v > 0)) && (u > v))) || (((u > 0) && (v > 0)) && (v > u))))
-  [ghost(proof)] fn `gcd_val` :: if..fi Branch #1 Postcondition (G1 => wp(S1, Q)) [BOUNDED (81 samples)] => true
-  [ghost(proof)] fn `gcd_val` :: if..fi Branch #2 Postcondition (G2 => wp(S2, Q)) [BOUNDED (81 samples)] => true
+  [ghost(proof)] fn `gcd_val` :: if..fi Branch #1 Postcondition (G1 => wp(S1, Q)) [BOUNDED (81 samples)] => (((u <= 0) || (v <= 0)) => terminates(0))
+  [ghost(proof)] fn `gcd_val` :: if..fi Branch #2 Postcondition (G2 => wp(S2, Q)) [BOUNDED (81 samples)] => ((((u > 0) && (v > 0)) && (u == v)) => terminates(u))
   [ghost(proof)] fn `gcd_val` :: if..fi Branch #3 Postcondition (G3 => wp(S3, Q)) [BOUNDED (69 of 81 samples)] => ((((u > 0) && (v > 0)) && (u > v)) => terminates(gcd_val((u - v), v)))
   [ghost(proof)] fn `gcd_val` :: if..fi Branch #4 Postcondition (G4 => wp(S4, Q)) [BOUNDED (69 of 81 samples)] => ((((u > 0) && (v > 0)) && (v > u)) => terminates(gcd_val(u, (v - u))))
   [ghost(proof)] fn `gcd_variant_step` :: Verus Ghost Proof Lemma ((Requires ∧ Body) => Ensures) [BOUNDED (81 samples)] => (((((x > 0) && (y > 0)) && (x > y)) && (((x - y) + y) == x)) => (((x - y) > 0) && (((x - y) + y) < (x + y))))
