@@ -5,7 +5,7 @@ All notable changes to **`bil` (Bounded Invariant Logic)** will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v0.9.0] - 2026-12-05
 
 ### Added
 - **Complete `bil emit-verus` expression and GCL emission (`src/verus.rs`, `tests/verus_emit.rs`, Phase 9.2).**
@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `do … od` state variable types in `src/wp.rs` are now inferred via `TypeEnv` for arbitrary initializer expressions (`Bool`, `String`, `Concept` with `with` updates, ADTs, function calls, expressions over earlier loop variables) instead of defaulting non-parameter initializers to `Int`.
   - `src/proof_check.rs` adds curried-implication congruence handling for Z3's `monotonicity` pretty-printing of nested `=>` and exact integer square identities (`X * X >= X`, `X * X >= -X`); `src/bil_smt.rs` extends Ackermannized `QF_UFLIA` uninterpreted functions to `Int` argument sorts alongside `Entity`.
   - `examples/gcd_refinement.bil` gives `gcd_val` a subtraction definition with `variant max(0, u + v)`: `18/19` obligations (including `do … od` initialization, both preservation branches, and both variant non-negativity/decrease branches) are now `PROVED (by z3)` with checked proof certificates (and `17/19` `PROVED (by bil-smt)`), leaving only `DoOdExitPostcondition` (`a % x == 0 && b % x == 0 && forall d ...` nonlinear `mod` induction) as `BOUNDED`.
+- **Foundations whitepaper (`docs/whitepaper/bil-foundations-whitepaper.md`).** Added a technical whitepaper documenting `bil`'s formalisms, verification engines, trust boundaries, and literature citations.
+
+### Security
+- Updated `Cargo.lock` dependencies (`serde_json` `1.0.154` → `1.0.157`, `serde`/`serde_core`/`serde_derive` `1.0.229` → `1.0.230`) to resolve RustSec advisories (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) and replace the yanked `serde` `1.0.229` release.
 
 ## [v0.8.1] - 2026-11-07
 
