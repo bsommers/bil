@@ -18,6 +18,7 @@ Milestones 1 to 8 are released and match the git tags `v0.1.0` to `v0.8.0`. `v0.
 | 6 | v0.6.0 | CI Gate, Counterexample Values & Hardening | Released |
 | 7 | v0.7.0 | Timed Guards, SMT Unfolding, Recursion & System to Verus Refinement | Released 2026-10-29 (patch v0.7.1) |
 | 8 | v0.8.0 | Solver independence (`bil-smt`) & `z3` proof checking | Released 2026-11-06 (patch v0.8.1) |
+| 9 | v0.9.0 | Unbounded `do … od` SMT Proofs & `emit-verus` Completeness | Complete (ready for release) |
 
 Milestones 3 to 6 were not in the earlier roadmap. They are filled in from `CHANGELOG.md` and the git tags. Task lines for them are shortened summaries; the CHANGELOG entry for each release has the detail.
 
@@ -194,5 +195,19 @@ Analysis: `docs/SOLVER-CONSIDERATIONS.md` (option D). Effort is an estimate: 8 t
   - `--prover auto` tries an installed solver first, then `bil-smt`. Results are labelled `PROVED (by bil-smt)`.
   - Update README solver wording, CHANGELOG, `docs/SEMANTICS.md`.
 
-### Phase 8.2: Proof checking (DONE 2026-11-07)
+### Phase 8.2: Proof checking (DONE 2026-11-07, released in `v0.8.1`)
 - 8.2.1 Option F: check z3 proof certificates inside bil (`src/proof_check.rs`, wired into `src/smt.rs`). Every `unsat` verdict from `z3` (both single queries and incremental `(push 1)`/`(pop 1)` batches) is re-queried with `(set-option :produce-proofs true)` and `(get-proof)` and verified by `check_z3_proof` before `Verdict::Inconsistent` (`PROVED`) is accepted; unverified or forged proofs downgrade to `Verdict::Unknown`.
+
+---
+
+## Milestone 9 (v0.9.0): Unbounded `do … od` SMT Proofs & `emit-verus` Completeness
+
+### Phase 9.1: Unbounded `do … od` verification in SMT (`src/wp.rs`, `src/unfold.rs`, `src/smt.rs`) — DONE
+- 9.1.1 Support recursive pure functions in loop invariants and contracts via SMT uninterpreted function declarations + one-step defining axioms / congruence in `src/unfold.rs` and `src/smt.rs` (with `src/proof_check.rs` curried-implication congruence + integer square identities and `src/bil_smt.rs` `Int`-arg Ackermannization), and add `variant max(0, u + v)` + subtraction form on `gcd_val` in `examples/gcd_refinement.bil`. — DONE
+- 9.1.2 Infer `do … od` state variable types for arbitrary initializer expressions via `TypeEnv` in `src/wp.rs` and prove `DoOdInitialization`, `DoOdPreservation`, `DoOdVariantNonNegative`, `DoOdVariantDecrease`, and `DoOdExitPostcondition` unboundedly via SMT (`z3` proof-checked / `bil-smt`). (`examples/gcd_refinement.bil` proves 18/19 obligations via proof-checked `z3` and 17/19 via `bil-smt`; only the nonlinear `mod` divisibility exit postcondition remains `BOUNDED`.) — DONE
+- 9.1.3 Update `docs/index.html` §3 (`examples/gcd_refinement.bil` output excerpt) and regression tests (`tests/bil_tests.rs`, `tests/cli.rs`, `tests/soundness.rs`). — DONE
+
+### Phase 9.2: `emit-verus` completeness (`src/verus.rs`, `tests/verus_emit.rs`) — DONE
+- 9.2.1 Emit valid Verus functional struct update syntax for `Expr::RecordWith` in `spec` contexts (`in_spec == true`) and non-cloning field updates in `exec` contexts (`src/verus.rs`, `VerusEmitter`, transitive `Copy`/`Structural` derives). — DONE
+- 9.2.2 Implement `Expr::LetIn`, `Expr::Match`, `Expr::List`, and expression-position GCL forms in `verus_expr`, fix `Expr::Quantifier` range binder naming, and replace silent `"()"` and `"=="` fallbacks with explicit `compile_error!(...)` diagnostics. — DONE
+- 9.2.3 Add Verus verification tests in `tests/verus_emit.rs` covering `RecordWith` in spec/invariant/exec contexts, `let … in`, `match` (ADT/Int/Bool/String), `List`, `compile_error!` diagnostics, and `do … od` loops (top-level and expression-position) with `fn requires` propagation. — DONE

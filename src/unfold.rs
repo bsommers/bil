@@ -18,13 +18,33 @@
 //! callee's `requires` and the variant check hold), so a failed check can never be hidden by a
 //! false hypothesis.
 
-use crate::ast::{BinOp, Expr, FnDecl, GclBody, Item, Program, SpecDecl, TypeExpr, UnaryOp};
+use crate::ast::{BinOp, Expr, FnDecl, GclBody, Item, Program, QuantifierKind, SpecDecl, TypeExpr, UnaryOp};
 use crate::builtins::BuiltinFn;
-use crate::expr_utils::subst_expr;
-use std::collections::BTreeMap;
+use crate::expr_utils::{format_expr_concise, free_vars, subst_expr};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Deepest chain of nested user calls that is unfolded before giving up.
 const MAX_DEPTH: usize = 16;
+
+/// An SMT uninterpreted function declaration required for a verified pure recursive `bil` function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UfDecl {
+    pub name: String,
+    pub params: Vec<TypeExpr>,
+    pub ret_ty: TypeExpr,
+}
+
+/// Context controlling how `unfold_user_calls_with_context` treats recursive functions.
+#[derive(Debug, Clone)]
+pub struct UnfoldContext<'a> {
+    /// Function whose own body/branches are currently being verified. Pre-seeding the unfolding
+    /// stack with it causes direct recursive calls to immediately check `variant` decrease and
+    /// apply the induction hypothesis (`ensures`).
+    pub enclosing_fn: Option<&'a str>,
+    /// Verified terminating, pure, deterministic recursive functions that callers and loop
+    /// invariants may encode via SMT uninterpreted functions + one-step defining axioms.
+    pub recursive_ufs: &'a BTreeSet<String>,
+}
 
 /// A VC with its user calls unfolded. `expr` mentions the `fresh` variables free; the VC holds iff
 /// `expr` holds for every value of them.
@@ -32,6 +52,7 @@ const MAX_DEPTH: usize = 16;
 pub struct Unfolded {
     pub expr: Expr,
     pub fresh: Vec<(String, TypeExpr)>,
+    pub uf_decls: Vec<UfDecl>,
 }
 
 /// Returns `vc` with every user-defined call unfolded, conjoined with the call-site contract checks.
@@ -39,11 +60,37 @@ pub struct Unfolded {
 /// call under a quantifier whose checks cannot be expressed), leaving the obligation to the bounded
 /// checker.
 pub fn unfold_user_calls(program: &Program, vc: &Expr) -> Option<Unfolded> {
+    let empty = BTreeSet::new();
+    unfold_user_calls_with_context(
+        program,
+        vc,
+        &UnfoldContext {
+            enclosing_fn: None,
+            recursive_ufs: &empty,
+        },
+    )
+}
+
+/// Like [`unfold_user_calls`], with an explicit [`UnfoldContext`] for enclosing-function induction
+/// and SMT uninterpreted-function encoding of verified pure recursive functions.
+pub fn unfold_user_calls_with_context(
+    program: &Program,
+    vc: &Expr,
+    ctx: &UnfoldContext<'_>,
+) -> Option<Unfolded> {
     let mut u = Unfolder {
         fns: BTreeMap::new(),
         specs: BTreeMap::new(),
         stack: Vec::new(),
         fresh: Vec::new(),
+        recursive_ufs: ctx.recursive_ufs,
+        uf_decls: Vec::new(),
+        uf_decl_names: BTreeSet::new(),
+        top_axioms: Vec::new(),
+        seen_top_axioms: BTreeSet::new(),
+        bound_vars: BTreeSet::new(),
+        in_uf_def: false,
+        enclosing_ret_ty: None,
     };
     for item in &program.items {
         match item {
@@ -60,13 +107,309 @@ pub fn unfold_user_calls(program: &Program, vc: &Expr) -> Option<Unfolded> {
         return Some(Unfolded {
             expr: vc.clone(),
             fresh: Vec::new(),
+            uf_decls: Vec::new(),
         });
     }
+    if let Some(encl) = ctx.enclosing_fn {
+        if let Some(&f) = u.fns.get(encl) {
+            let id_map: BTreeMap<String, Expr> = f
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), Expr::Var(p.name.clone())))
+                .collect();
+            u.stack.push((f.name.as_str(), id_map));
+            u.enclosing_ret_ty = Some(&f.ret_ty);
+        }
+    }
     let p = u.go(vc, None)?;
+    let mut assume = p.assume;
+    for ax in u.top_axioms.into_iter().rev() {
+        assume = conj(ax, assume);
+    }
+    let expr = implies(assume, conj(p.safe, p.value));
+    let used = free_vars(&expr);
+    let fresh = u
+        .fresh
+        .into_iter()
+        .filter(|(name, _)| used.contains(name))
+        .collect();
     Some(Unfolded {
-        expr: implies(p.assume, conj(p.safe, p.value)),
-        fresh: u.fresh,
+        expr,
+        fresh,
+        uf_decls: u.uf_decls,
     })
+}
+
+/// Returns `true` if `expr` contains a direct call to `name` anywhere in its syntax tree.
+pub fn expr_calls_fn(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Call { func, args } => {
+            func == name || args.iter().any(|a| expr_calls_fn(a, name))
+        }
+        Expr::Unary { expr: inner, .. } => expr_calls_fn(inner, name),
+        Expr::Binary { left, right, .. } => {
+            expr_calls_fn(left, name) || expr_calls_fn(right, name)
+        }
+        Expr::Quantifier { domain, body, .. } => {
+            expr_calls_fn(domain, name) || expr_calls_fn(body, name)
+        }
+        Expr::IfFi { branches } => branches.iter().any(|b| {
+            expr_calls_fn(&b.guard, name)
+                || match &b.body {
+                    GclBody::Expr(e) => expr_calls_fn(e, name),
+                    GclBody::Updates(ups) => ups.iter().any(|(_, ue)| expr_calls_fn(ue, name)),
+                    GclBody::Skip | GclBody::Abort => false,
+                }
+        }),
+        Expr::DoOd {
+            inits,
+            invariant,
+            variant,
+            branches,
+            then_expr,
+        } => {
+            inits.iter().any(|(_, e)| expr_calls_fn(e, name))
+                || invariant.as_deref().is_some_and(|e| expr_calls_fn(e, name))
+                || variant.as_deref().is_some_and(|e| expr_calls_fn(e, name))
+                || branches.iter().any(|b| {
+                    expr_calls_fn(&b.guard, name)
+                        || match &b.body {
+                            GclBody::Expr(e) => expr_calls_fn(e, name),
+                            GclBody::Updates(ups) => {
+                                ups.iter().any(|(_, ue)| expr_calls_fn(ue, name))
+                            }
+                            GclBody::Skip | GclBody::Abort => false,
+                        }
+                })
+                || expr_calls_fn(then_expr, name)
+        }
+        Expr::Match { scrutinee, arms } => {
+            expr_calls_fn(scrutinee, name)
+                || arms.iter().any(|a| expr_calls_fn(&a.body, name))
+        }
+        Expr::RecordInit { fields, .. } => fields.iter().any(|(_, e)| expr_calls_fn(e, name)),
+        Expr::RecordWith { base, updates } => {
+            expr_calls_fn(base, name) || updates.iter().any(|(_, e)| expr_calls_fn(e, name))
+        }
+        Expr::FieldAccess { base, .. } => expr_calls_fn(base, name),
+        Expr::List(items) => items.iter().any(|e| expr_calls_fn(e, name)),
+        Expr::LetIn { value, body, .. } => {
+            expr_calls_fn(value, name) || expr_calls_fn(body, name)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `expr` contains any function call (user or builtin).
+pub fn expr_contains_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. } => true,
+        Expr::Unary { expr: inner, .. } => expr_contains_call(inner),
+        Expr::Binary { left, right, .. } => expr_contains_call(left) || expr_contains_call(right),
+        Expr::Quantifier { domain, body, .. } => {
+            expr_contains_call(domain) || expr_contains_call(body)
+        }
+        Expr::IfFi { branches } => branches.iter().any(|b| {
+            expr_contains_call(&b.guard)
+                || match &b.body {
+                    GclBody::Expr(e) => expr_contains_call(e),
+                    GclBody::Updates(ups) => ups.iter().any(|(_, ue)| expr_contains_call(ue)),
+                    GclBody::Skip | GclBody::Abort => false,
+                }
+        }),
+        Expr::DoOd {
+            inits,
+            invariant,
+            variant,
+            branches,
+            then_expr,
+        } => {
+            inits.iter().any(|(_, e)| expr_contains_call(e))
+                || invariant.as_deref().is_some_and(expr_contains_call)
+                || variant.as_deref().is_some_and(expr_contains_call)
+                || branches.iter().any(|b| {
+                    expr_contains_call(&b.guard)
+                        || match &b.body {
+                            GclBody::Expr(e) => expr_contains_call(e),
+                            GclBody::Updates(ups) => {
+                                ups.iter().any(|(_, ue)| expr_contains_call(ue))
+                            }
+                            GclBody::Skip | GclBody::Abort => false,
+                        }
+                })
+                || expr_contains_call(then_expr)
+        }
+        Expr::Match { scrutinee, arms } => {
+            expr_contains_call(scrutinee) || arms.iter().any(|a| expr_contains_call(&a.body))
+        }
+        Expr::RecordInit { fields, .. } => fields.iter().any(|(_, e)| expr_contains_call(e)),
+        Expr::RecordWith { base, updates } => {
+            expr_contains_call(base) || updates.iter().any(|(_, e)| expr_contains_call(e))
+        }
+        Expr::FieldAccess { base, .. } => expr_contains_call(base),
+        Expr::List(items) => items.iter().any(expr_contains_call),
+        Expr::LetIn { value, body, .. } => expr_contains_call(value) || expr_contains_call(body),
+        _ => false,
+    }
+}
+
+/// Checks whether a function body is pure & deterministic in shape and collects all SMT VCs
+/// required to prove that every `if..fi` in `f`'s body is total and pairwise disjoint under
+/// `f.requires` (so its one-step defining axiom is guaranteed consistent).
+/// Returns `None` if `f.body` contains impure/nondeterministic constructs, calls to functions
+/// outside `BuiltinFn ∪ {f.name} ∪ allowed_callees`, or unused `let` bindings.
+pub fn collect_pure_determinism_vcs(
+    f: &FnDecl,
+    allowed_callees: &BTreeSet<String>,
+) -> Option<Vec<Expr>> {
+    let pre = f.requires.clone().unwrap_or(Expr::Bool(true));
+    let mut vcs = Vec::new();
+    check_pure_body_shape(&f.body, &f.name, allowed_callees, &pre, true, &mut vcs)?;
+    Some(vcs)
+}
+
+fn check_pure_body_shape(
+    expr: &Expr,
+    self_name: &str,
+    allowed_callees: &BTreeSet<String>,
+    path_cond: &Expr,
+    allow_multi_if: bool,
+    vcs: &mut Vec<Expr>,
+) -> Option<()> {
+    match expr {
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Var(_) => Some(()),
+        Expr::Unary { expr: inner, .. } => {
+            check_pure_body_shape(inner, self_name, allowed_callees, path_cond, false, vcs)
+        }
+        Expr::Binary { op, left, right } => {
+            if matches!(op, BinOp::Range | BinOp::RangeInc | BinOp::In | BinOp::Pipe) {
+                return None;
+            }
+            check_pure_body_shape(left, self_name, allowed_callees, path_cond, false, vcs)?;
+            check_pure_body_shape(right, self_name, allowed_callees, path_cond, false, vcs)
+        }
+        Expr::FieldAccess { base, .. } => {
+            check_pure_body_shape(base, self_name, allowed_callees, path_cond, false, vcs)
+        }
+        Expr::Call { func, args } => {
+            if BuiltinFn::from_name(func).is_none()
+                && func != self_name
+                && !allowed_callees.contains(func)
+            {
+                return None;
+            }
+            for a in args {
+                check_pure_body_shape(a, self_name, allowed_callees, path_cond, false, vcs)?;
+            }
+            Some(())
+        }
+        Expr::LetIn { name, value, body } => {
+            if !free_vars(body).contains(name) {
+                return None;
+            }
+            check_pure_body_shape(value, self_name, allowed_callees, path_cond, false, vcs)?;
+            let mut inner_vcs = Vec::new();
+            check_pure_body_shape(
+                body,
+                self_name,
+                allowed_callees,
+                path_cond,
+                allow_multi_if,
+                &mut inner_vcs,
+            )?;
+            for vc in inner_vcs {
+                vcs.push(Expr::LetIn {
+                    name: name.clone(),
+                    value: value.clone(),
+                    body: Box::new(vc),
+                });
+            }
+            Some(())
+        }
+        Expr::IfFi { branches } => {
+            if branches.is_empty() {
+                return None;
+            }
+            if !allow_multi_if {
+                // Inside an arithmetic/boolean subexpression, only 2-branch complementary `ite` is allowed.
+                let [then_b, else_b] = branches.as_slice() else {
+                    return None;
+                };
+                let (GclBody::Expr(a), GclBody::Expr(b)) = (&then_b.body, &else_b.body) else {
+                    return None;
+                };
+                let complementary = matches!(
+                    &else_b.guard,
+                    Expr::Unary { op: UnaryOp::Not, expr } if **expr == then_b.guard
+                );
+                if !complementary {
+                    return None;
+                }
+                check_pure_body_shape(
+                    &then_b.guard,
+                    self_name,
+                    allowed_callees,
+                    path_cond,
+                    false,
+                    vcs,
+                )?;
+                check_pure_body_shape(
+                    a,
+                    self_name,
+                    allowed_callees,
+                    &conj(path_cond.clone(), then_b.guard.clone()),
+                    false,
+                    vcs,
+                )?;
+                return check_pure_body_shape(
+                    b,
+                    self_name,
+                    allowed_callees,
+                    &conj(path_cond.clone(), else_b.guard.clone()),
+                    false,
+                    vcs,
+                );
+            }
+
+            let mut any_guard = Expr::Bool(false);
+            for br in branches {
+                check_pure_body_shape(
+                    &br.guard,
+                    self_name,
+                    allowed_callees,
+                    path_cond,
+                    false,
+                    vcs,
+                )?;
+                any_guard = disj(any_guard, br.guard.clone());
+            }
+            vcs.push(implies(path_cond.clone(), any_guard));
+            for i in 0..branches.len() {
+                for j in (i + 1)..branches.len() {
+                    let overlap = conj(branches[i].guard.clone(), branches[j].guard.clone());
+                    vcs.push(implies(path_cond.clone(), not(overlap)));
+                }
+            }
+            for br in branches {
+                match &br.body {
+                    GclBody::Expr(e) => {
+                        let branch_pc = conj(path_cond.clone(), br.guard.clone());
+                        check_pure_body_shape(
+                            e,
+                            self_name,
+                            allowed_callees,
+                            &branch_pc,
+                            true,
+                            vcs,
+                        )?;
+                    }
+                    GclBody::Abort | GclBody::Skip | GclBody::Updates(_) => return None,
+                }
+            }
+            Some(())
+        }
+        _ => None,
+    }
 }
 
 /// One unfolded expression: its `value`, the condition `safe` under which evaluating it raises no
@@ -93,6 +436,14 @@ struct Unfolder<'a> {
     /// Active unfoldings, innermost last, with each one's parameter-to-argument map.
     stack: Vec<(&'a str, BTreeMap<String, Expr>)>,
     fresh: Vec<(String, TypeExpr)>,
+    recursive_ufs: &'a BTreeSet<String>,
+    uf_decls: Vec<UfDecl>,
+    uf_decl_names: BTreeSet<String>,
+    top_axioms: Vec<Expr>,
+    seen_top_axioms: BTreeSet<String>,
+    bound_vars: BTreeSet<String>,
+    in_uf_def: bool,
+    enclosing_ret_ty: Option<&'a TypeExpr>,
 }
 
 impl<'a> Unfolder<'a> {
@@ -143,8 +494,18 @@ impl<'a> Unfolder<'a> {
                 })
             }
             Expr::LetIn { name, value, body } => {
-                let v = self.go(value, None)?;
-                let b = self.go(body, ty)?;
+                let val_ty = if name == "result" && **body == Expr::Bool(true) {
+                    self.enclosing_ret_ty
+                } else {
+                    None
+                };
+                let v = self.go(value, val_ty)?;
+                let had_var = !self.bound_vars.insert(name.clone());
+                let b = self.go(body, ty);
+                if !had_var {
+                    self.bound_vars.remove(name);
+                }
+                let b = b?;
                 let let_in = |x: Expr| {
                     if x == Expr::Bool(true) {
                         x
@@ -169,16 +530,30 @@ impl<'a> Unfolder<'a> {
                 body,
             } => {
                 let d = self.go(domain, None)?;
-                let b = self.go(body, None)?;
-                if b.safe != Expr::Bool(true) || b.assume != Expr::Bool(true) {
+                let fresh_before = self.fresh.len();
+                let had_var = !self.bound_vars.insert(var.clone());
+                let b = self.go(body, None);
+                if !had_var {
+                    self.bound_vars.remove(var);
+                }
+                let b = b?;
+                if b.safe != Expr::Bool(true) || self.fresh.len() != fresh_before {
                     return None;
                 }
+                let body_val = if b.assume == Expr::Bool(true) {
+                    b.value
+                } else {
+                    match kind {
+                        QuantifierKind::Forall => implies(b.assume, b.value),
+                        QuantifierKind::Exists | QuantifierKind::Choose => conj(b.assume, b.value),
+                    }
+                };
                 Some(Part {
                     value: Expr::Quantifier {
                         kind: kind.clone(),
                         var: var.clone(),
                         domain: Box::new(d.value),
-                        body: Box::new(b.value),
+                        body: Box::new(body_val),
                     },
                     ..d
                 })
@@ -242,8 +617,11 @@ impl<'a> Unfolder<'a> {
                         });
                     }
                 };
-                let recursive = self.stack.iter().any(|(n, _)| *n == callee.name);
-                let p = if recursive {
+                let on_stack = self.stack.iter().any(|(n, _)| *n == callee.name);
+                let is_recursive_uf = self.recursive_ufs.contains(&callee.name);
+                let p = if is_recursive_uf && (self.in_uf_def || !on_stack) {
+                    self.uf_call(callee, &arg_vals)?
+                } else if on_stack {
                     self.abstract_call(callee, &arg_vals)?
                 } else if self.stack.len() >= MAX_DEPTH {
                     return None;
@@ -259,6 +637,159 @@ impl<'a> Unfolder<'a> {
             // Literals and variables need no unfolding. Forms the SMT encoding rejects anyway
             // (`do..od`, `match`, records, lists) are left as-is.
             _ => Some(Part::pure(e.clone())),
+        }
+    }
+
+    fn record_uf_decl(&mut self, f: &FnDecl) {
+        if self.uf_decl_names.insert(f.name.clone()) {
+            self.uf_decls.push(UfDecl {
+                name: f.name.clone(),
+                params: f.params.iter().map(|p| p.ty.clone()).collect(),
+                ret_ty: f.ret_ty.clone(),
+            });
+        }
+    }
+
+    /// Encodes a call to a verified pure recursive function `f` as an SMT uninterpreted function
+    /// application `fn_f(args)` with a one-step defining axiom and `f`'s proved `ensures`.
+    fn uf_call(&mut self, f: &'a FnDecl, args: &[Expr]) -> Option<Part> {
+        self.record_uf_decl(f);
+        let call_expr = Expr::Call {
+            func: f.name.clone(),
+            args: args.to_vec(),
+        };
+        let (pre, post) = self.contract(f, args, &call_expr);
+        let can_hoist = free_vars(&call_expr).is_disjoint(&self.bound_vars);
+
+        if self.in_uf_def {
+            // Inside another defining axiom: keep the call uninterpreted (no second-step
+            // unfolding), and attach `f`'s proved `ensures` if any.
+            let mut part = Part::pure(call_expr.clone());
+            if !post.is_empty() {
+                let ens_key = format!("ens:{}", format_expr_concise(&call_expr));
+                if !can_hoist || self.seen_top_axioms.insert(ens_key) {
+                    let mut entry = Expr::Bool(true);
+                    for c in pre {
+                        let p = self.go(&c, None)?;
+                        entry = conj(entry, p.value);
+                    }
+                    let mut exit = Expr::Bool(true);
+                    for c in post {
+                        let p = self.go(&c, None)?;
+                        exit = conj(exit, conj(p.assume, p.value));
+                    }
+                    let ax = implies(entry, exit);
+                    if can_hoist {
+                        self.top_axioms.push(ax);
+                    } else {
+                        part.assume = conj(part.assume, ax);
+                    }
+                }
+            }
+            return Some(part);
+        }
+
+        let mut part = Part::pure(call_expr.clone());
+        let mut entry = Expr::Bool(true);
+        for c in pre {
+            let p = self.go(&c, None)?;
+            part.safe = conj(part.safe, conj(p.safe, p.value.clone()));
+            part.assume = conj(part.assume, p.assume);
+            entry = conj(entry, p.value);
+        }
+
+        let def_key = format!("def:{}", format_expr_concise(&call_expr));
+        if !can_hoist || self.seen_top_axioms.insert(def_key) {
+            let map = param_map(f.params.iter().map(|p| &p.name), args);
+            let prev_in_uf_def = self.in_uf_def;
+            let fresh_before = self.fresh.len();
+            self.in_uf_def = true;
+            self.stack.push((f.name.as_str(), map.clone()));
+
+            let def_body = subst_expr(&f.body, &map);
+            let def_ax = self.defining_axiom_for(&call_expr, &def_body);
+
+            let mut exit = Expr::Bool(true);
+            let mut post_ok = true;
+            for c in post {
+                if let Some(p) = self.go(&c, None) {
+                    if p.safe != Expr::Bool(true) {
+                        post_ok = false;
+                        break;
+                    }
+                    exit = conj(exit, conj(p.assume, p.value));
+                } else {
+                    post_ok = false;
+                    break;
+                }
+            }
+
+            self.stack.pop();
+            self.in_uf_def = prev_in_uf_def;
+
+            let def_ax = def_ax?;
+            if !post_ok || self.fresh.len() != fresh_before {
+                return None;
+            }
+            let full_ax = implies(entry, conj(def_ax, exit));
+            if can_hoist {
+                self.top_axioms.push(full_ax);
+            } else {
+                part.assume = conj(part.assume, full_ax);
+            }
+        }
+        Some(part)
+    }
+
+    /// Builds a one-step defining equation `lhs == body`, splitting pure top-level `if..fi`
+    /// branches into guarded implications `G_i => (lhs == body_i)`.
+    fn defining_axiom_for(&mut self, lhs: &Expr, body: &Expr) -> Option<Expr> {
+        match body {
+            Expr::IfFi { branches } => {
+                if branches.is_empty() {
+                    return None;
+                }
+                let mut acc = Expr::Bool(true);
+                for br in branches {
+                    let g = self.go(&br.guard, None)?;
+                    if g.safe != Expr::Bool(true) {
+                        return None;
+                    }
+                    let b_ax = match &br.body {
+                        GclBody::Expr(e) => self.defining_axiom_for(lhs, e)?,
+                        GclBody::Abort | GclBody::Skip | GclBody::Updates(_) => return None,
+                    };
+                    acc = conj(acc, conj(g.assume, implies(g.value, b_ax)));
+                }
+                Some(acc)
+            }
+            Expr::LetIn { name, value, body } => {
+                let v = self.go(value, None)?;
+                if v.safe != Expr::Bool(true) {
+                    return None;
+                }
+                let had_var = !self.bound_vars.insert(name.clone());
+                let b_ax = self.defining_axiom_for(lhs, body);
+                if !had_var {
+                    self.bound_vars.remove(name);
+                }
+                let b_ax = b_ax?;
+                Some(conj(
+                    v.assume,
+                    Expr::LetIn {
+                        name: name.clone(),
+                        value: Box::new(v.value),
+                        body: Box::new(b_ax),
+                    },
+                ))
+            }
+            other => {
+                let p = self.go(other, None)?;
+                if p.safe != Expr::Bool(true) {
+                    return None;
+                }
+                Some(conj(p.assume, bin(BinOp::Eq, lhs.clone(), p.value)))
+            }
         }
     }
 
@@ -387,6 +918,14 @@ fn conj(a: Expr, b: Expr) -> Expr {
 fn implies(a: Expr, b: Expr) -> Expr {
     if b == Expr::Bool(true) || a == Expr::Bool(true) {
         return b;
+    }
+    if let Expr::Binary {
+        op: BinOp::Implies,
+        left,
+        right,
+    } = b
+    {
+        return bin(BinOp::Implies, conj(a, *left), *right);
     }
     bin(BinOp::Implies, a, b)
 }

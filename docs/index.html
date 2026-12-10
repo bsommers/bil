@@ -202,7 +202,7 @@ footer .r{margin-left:auto}
   x &gt; y <span class="a">-&gt;</span> x := x - y
 <span class="a">[]</span> y &gt; x <span class="a">-&gt;</span> y := y - x
 <span class="k">od</span></pre>
-      <div class="res" style="color:var(--dim)"><span class="s">[PROVED (by z3)]</span> refinement of <code>gcd_spec</code><br><span class="w">[BOUNDED (6561 samples)]</span> invariant preservation</div>
+      <div class="res" style="color:var(--dim)"><span class="s">[PROVED (by z3)]</span> refinement, loop invariant &amp; variant (18/19)<br><span class="w">[BOUNDED (4785 of 6561 samples)]</span> exit divisibility postcondition</div>
     </figure>
   </header>
 
@@ -306,13 +306,13 @@ footer .r{margin-left:auto}
     <div class="term">
       <div class="bar"><span>$ bil verify examples/gcd_refinement.bil</span><span>excerpt</span></div>
 <pre><span class="s">[PROVED (by z3)]</span> fn `gcd_val` — if..fi Guard Totality
-<span class="s">[PROVED (by z3)]</span> fn `gcd` — Refinement Weakened Precondition
 <span class="s">[PROVED (by z3)]</span> fn `gcd` — Refinement Strengthened Postcondition
-<span class="w">[BOUNDED (81 samples)]</span> fn `gcd` — do..od
-    Invariant Initialization (Pre =&gt; I)
-<span class="w">[BOUNDED (6561 samples)]</span> fn `gcd` — do..od
-    Invariant Preservation Branch #1 (I ∧ G1 =&gt; wp(S1, I))</pre>
-      <div class="bar" style="border-top:1px solid var(--line);border-bottom:0"><span>The refinement is proved. The loop invariant is only sampled.</span></div>
+<span class="s">[PROVED (by z3)]</span> fn `gcd` — do..od Invariant Initialization (Pre =&gt; I)
+<span class="s">[PROVED (by z3)]</span> fn `gcd` — do..od Invariant Preservation Branch #1
+<span class="s">[PROVED (by z3)]</span> fn `gcd` — do..od Variant Strict Decrease Branch #1
+<span class="w">[BOUNDED (4785 of 6561 samples)]</span> fn `gcd` — do..od
+    Exit Correctness (I ∧ ¬BB =&gt; Post)</pre>
+      <div class="bar" style="border-top:1px solid var(--line);border-bottom:0"><span>Refinement, loop invariant, and variant are proved (18/19). Only the nonlinear mod exit postcondition is sampled.</span></div>
     </div>
   </div>
 

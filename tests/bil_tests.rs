@@ -372,4 +372,168 @@ fn test_native_aot_build_and_binary_execution() {
     );
 }
 
+#[test]
+fn test_gcd_refinement_do_od_proved_unboundedly() {
+    use bil::smt::Prover;
+    use bil::wp::{ObligationKind, Status};
+
+    let src = std::fs::read_to_string("examples/gcd_refinement.bil").unwrap();
+    let sess = bil::CompilationSession::from_source(&src).expect("compile gcd_refinement.bil");
+
+    for (prover, expected_by) in [(Prover::Z3, "z3"), (Prover::BilSmt, "bil-smt")] {
+        if prover == Prover::Z3 && bil::smt::find_solver_binary("z3").is_none() {
+            continue;
+        }
+        let obs = sess.verify_with_prover(prover);
+        // `gcd_val` (5 obligations) must be proved including recursive termination.
+        let gcd_val_obs: Vec<_> = obs.iter().filter(|o| o.fn_name == "gcd_val").collect();
+        assert_eq!(gcd_val_obs.len(), 5);
+        for ob in &gcd_val_obs {
+            assert_eq!(
+                ob.status,
+                Status::Proved {
+                    by: expected_by.into()
+                },
+                "gcd_val {} under {}: {:?}",
+                ob.kind,
+                expected_by,
+                ob.status
+            );
+        }
+        // `gcd`'s do..od initialization, both preservation branches, and all 4 variant obligations
+        // must be PROVED unboundedly; only the nonlinear `%` exit postcondition stays BOUNDED.
+        for kind in [
+            ObligationKind::DoOdInitialization,
+            ObligationKind::DoOdPreservation(0),
+            ObligationKind::DoOdPreservation(1),
+            ObligationKind::DoOdVariantNonNegative(0),
+            ObligationKind::DoOdVariantNonNegative(1),
+            ObligationKind::DoOdVariantDecrease(0),
+            ObligationKind::DoOdVariantDecrease(1),
+        ] {
+            let ob = obs
+                .iter()
+                .find(|o| o.fn_name == "gcd" && o.kind == kind)
+                .unwrap_or_else(|| panic!("missing gcd obligation {:?}", kind));
+            assert_eq!(
+                ob.status,
+                Status::Proved {
+                    by: expected_by.into()
+                },
+                "gcd {:?} under {}: {:?}",
+                kind,
+                expected_by,
+                ob.status
+            );
+        }
+        let exit_ob = obs
+            .iter()
+            .find(|o| o.fn_name == "gcd" && o.kind == ObligationKind::DoOdExitPostcondition)
+            .expect("missing DoOdExitPostcondition");
+        assert!(
+            matches!(exit_ob.status, Status::BoundedOnly { .. }),
+            "nonlinear mod exit postcondition should remain honestly BOUNDED, got {:?}",
+            exit_ob.status
+        );
+    }
+}
+
+#[test]
+fn test_do_od_all_five_obligations_proved_with_recursive_fn_and_non_int_state() {
+    use bil::smt::Prover;
+    use bil::wp::{ObligationKind, Status};
+
+    let src = r#"
+        concept Tank {
+          id: String,
+          pressure: Int
+        }
+        type Mode = Idle | Running
+
+        fn gcd_val(u: Int, v: Int) -> Int
+          variant max(0, u + v)
+        =
+          if u <= 0 || v <= 0         -> 0
+          [] u > 0 && v > 0 && u == v -> u
+          [] u > 0 && v > 0 && u > v  -> gcd_val(u - v, v)
+          [] u > 0 && v > 0 && v > u  -> gcd_val(u, v - u)
+          fi
+
+        fn gcd_pure(a: Int, b: Int) -> Int
+          requires a > 0 && b > 0
+          ensures  result > 0 && result == gcd_val(a, b)
+        =
+          do x = a, y = b
+            invariant x > 0 && y > 0 && gcd_val(x, y) == gcd_val(a, b)
+            variant   x + y
+          :
+            x > y -> x := x - y
+          [] y > x -> y := y - x
+          od
+          then x
+
+        // Non-parameter initializers: Bool expression, Concept `with`, String field, nullary ADT
+        fn cool_unit(u0: Tank) -> Tank
+          requires u0.pressure >= 0
+          ensures  result.pressure <= 100 && result.pressure >= 0 && result.id == u0.id
+        =
+          do cur = u0 with { pressure: max(0, u0.pressure) },
+             done = (u0.pressure <= 100),
+             tag = u0.id,
+             mode = Running
+            invariant cur.pressure >= 0
+                      && (done == (cur.pressure <= 100))
+                      && cur.id == u0.id
+                      && tag == u0.id
+                      && (mode == Running || mode == Idle)
+            variant cur.pressure
+          :
+            !done ->
+              cur := cur with { pressure: max(0, cur.pressure - 50) },
+              done := (max(0, cur.pressure - 50) <= 100),
+              mode := Idle
+          od
+          then cur
+    "#;
+
+    let sess = bil::CompilationSession::from_source(src).expect("compile");
+    for (prover, expected_by) in [(Prover::Z3, "z3"), (Prover::BilSmt, "bil-smt")] {
+        if prover == Prover::Z3 && bil::smt::find_solver_binary("z3").is_none() {
+            continue;
+        }
+        let obs = sess.verify_with_prover(prover);
+        for ob in &obs {
+            assert_eq!(
+                ob.status,
+                Status::Proved {
+                    by: expected_by.into()
+                },
+                "{} {:?} under {}: {:?}",
+                ob.fn_name,
+                ob.kind,
+                expected_by,
+                ob.status
+            );
+        }
+        // Confirm all 5 do..od obligation kinds are present and proved for both loops.
+        for fn_name in ["gcd_pure", "cool_unit"] {
+            for kind in [
+                ObligationKind::DoOdInitialization,
+                ObligationKind::DoOdPreservation(0),
+                ObligationKind::DoOdVariantNonNegative(0),
+                ObligationKind::DoOdVariantDecrease(0),
+                ObligationKind::DoOdExitPostcondition,
+            ] {
+                assert!(
+                    obs.iter().any(|o| o.fn_name == fn_name && o.kind == kind),
+                    "missing {} {:?}",
+                    fn_name,
+                    kind
+                );
+            }
+        }
+    }
+}
+
+
 
