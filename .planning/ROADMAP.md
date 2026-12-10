@@ -6,7 +6,7 @@ Planning IDs are `N.P.T` = Milestone.Phase.Task (for example `7.3.4` is Mileston
 
 Release versions line up with milestones: **Milestone N ships as release `v0.N.0`.** A fix released between milestones is `v0.N.Z` with `Z` counting patches (this `Z` is a release patch number, not a task number).
 
-Milestones 1 to 8 are released and match the git tags `v0.1.0` to `v0.8.0`. `v0.7.1` is a patch release of Milestone 7 that carries the Apache-2.0 license in `Cargo.toml`. Tags `v0.1.0` to `v0.7.0` were moved to metadata-only commits with the same license change (code unchanged).
+Milestones 1 to 9 are released and match the git tags `v0.1.0` to `v0.9.0`. `v0.7.1` is a patch release of Milestone 7 that carries the Apache-2.0 license in `Cargo.toml`. Tags `v0.1.0` to `v0.7.0` were moved to metadata-only commits with the same license change (code unchanged).
 
 | Milestone | Release | Name | Status |
 |---|---|---|---|
@@ -18,7 +18,7 @@ Milestones 1 to 8 are released and match the git tags `v0.1.0` to `v0.8.0`. `v0.
 | 6 | v0.6.0 | CI Gate, Counterexample Values & Hardening | Released |
 | 7 | v0.7.0 | Timed Guards, SMT Unfolding, Recursion & System to Verus Refinement | Released 2026-10-29 (patch v0.7.1) |
 | 8 | v0.8.0 | Solver independence (`bil-smt`) & `z3` proof checking | Released 2026-11-06 (patch v0.8.1) |
-| 9 | v0.9.0 | Unbounded `do … od` SMT Proofs & `emit-verus` Completeness | Complete (ready for release) |
+| 9 | v0.9.0 | Unbounded `do … od` SMT Proofs & `emit-verus` Completeness | Released 2026-12-05 |
 
 Milestones 3 to 6 were not in the earlier roadmap. They are filled in from `CHANGELOG.md` and the git tags. Task lines for them are shortened summaries; the CHANGELOG entry for each release has the detail.
 
@@ -201,6 +201,8 @@ Analysis: `docs/SOLVER-CONSIDERATIONS.md` (option D). Effort is an estimate: 8 t
 ---
 
 ## Milestone 9 (v0.9.0): Unbounded `do … od` SMT Proofs & `emit-verus` Completeness
+
+Released as `v0.9.0` on 2026-12-05.
 
 ### Phase 9.1: Unbounded `do … od` verification in SMT (`src/wp.rs`, `src/unfold.rs`, `src/smt.rs`) — DONE
 - 9.1.1 Support recursive pure functions in loop invariants and contracts via SMT uninterpreted function declarations + one-step defining axioms / congruence in `src/unfold.rs` and `src/smt.rs` (with `src/proof_check.rs` curried-implication congruence + integer square identities and `src/bil_smt.rs` `Int`-arg Ackermannization), and add `variant max(0, u + v)` + subtraction form on `gcd_val` in `examples/gcd_refinement.bil`. — DONE
