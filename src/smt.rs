@@ -1050,7 +1050,7 @@ pub fn emit_vc_smt2_with_context(
     proved_lemmas: &[ProofDecl],
     ctx: &crate::unfold::UnfoldContext<'_>,
 ) -> Option<(String, bool)> {
-    let (vc_smt, uf_decls) = vc_to_smt_with_context(program, ontology, vc, ctx)?;
+    let (vc_smt, uf_decls) = vc_to_smt_with_context(program, ontology, params, vc, ctx)?;
     let uses_uf = !uf_decls.is_empty();
     let mut s = emit_vc_smt2_header_with_ufs(
         program,
@@ -1072,24 +1072,61 @@ pub fn emit_vc_smt2_with_context(
 /// The fresh values that unfolding introduces (results of recursive calls and of `if..fi`) are
 /// universally quantified.
 pub fn vc_to_smt(program: &Program, ontology: &OntologyRegistry, vc: &Expr) -> Option<String> {
+    vc_to_smt_with_params(program, ontology, &[], vc)
+}
+
+/// [`vc_to_smt`] with the VC's free parameters, so `Rat`-typed ones select Real operators.
+pub fn vc_to_smt_with_params(
+    program: &Program,
+    ontology: &OntologyRegistry,
+    params: &[Param],
+    vc: &Expr,
+) -> Option<String> {
     let empty = BTreeSet::new();
     let ctx = crate::unfold::UnfoldContext {
         enclosing_fn: None,
         recursive_ufs: &empty,
     };
-    vc_to_smt_with_context(program, ontology, vc, &ctx).map(|(s, _)| s)
+    vc_to_smt_with_context(program, ontology, params, vc, &ctx).map(|(s, _)| s)
 }
 
-/// Like [`vc_to_smt`], returning `(smt_term, required_uf_decls)` using `ctx`.
+/// Like [`vc_to_smt_with_params`], returning `(smt_term, required_uf_decls)` using `ctx`.
 pub fn vc_to_smt_with_context(
     program: &Program,
     ontology: &OntologyRegistry,
+    params: &[Param],
     vc: &Expr,
     ctx: &crate::unfold::UnfoldContext<'_>,
 ) -> Option<(String, Vec<crate::unfold::UfDecl>)> {
     let unfolded = crate::unfold::unfold_user_calls_with_context(program, vc, ctx)?;
+    let is_rat_ty = |t: &TypeExpr| matches!(t, TypeExpr::Named(n) if n == "Rat");
+    let mut rats: BTreeSet<String> = params
+        .iter()
+        .filter(|p| is_rat_ty(&p.ty))
+        .map(|p| p.name.clone())
+        .collect();
+    rats.extend(
+        unfolded
+            .fresh
+            .iter()
+            .filter(|(_, t)| is_rat_ty(t))
+            .map(|(n, _)| n.clone()),
+    );
     let uf_names: BTreeSet<String> = unfolded.uf_decls.iter().map(|d| d.name.clone()).collect();
-    let body = expr_to_smt_with_ufs(&unfolded.expr, ontology, None, &uf_names)?;
+    let rat_ufs: BTreeSet<String> = unfolded
+        .uf_decls
+        .iter()
+        .filter(|d| is_rat_ty(&d.ret_ty))
+        .map(|d| d.name.clone())
+        .collect();
+    let body = expr_to_smt_with_ufs_and_rats(
+        &unfolded.expr,
+        ontology,
+        None,
+        &uf_names,
+        &rats,
+        &rat_ufs,
+    )?;
     if unfolded.fresh.is_empty() {
         return Some((body, unfolded.uf_decls));
     }
@@ -1108,7 +1145,7 @@ fn map_type_to_smt(ty: &TypeExpr, ontology: &OntologyRegistry) -> String {
     match ty {
         TypeExpr::Named(n) => match n.as_str() {
             "Int" | "Integer" => "Int".to_string(),
-            "Float" | "Double" => "Real".to_string(),
+            "Float" | "Double" | "Rat" => "Real".to_string(),
             "Bool" | "Boolean" => "Bool".to_string(),
             "String" | "Str" => "String".to_string(),
             other if ontology.concepts.contains_key(other) => "Entity".to_string(),
@@ -1126,7 +1163,7 @@ pub(crate) fn map_type_to_smt_opt(
     match ty {
         TypeExpr::Named(n) => match n.as_str() {
             "Int" | "Integer" => Some("Int".to_string()),
-            "Float" | "Double" => Some("Real".to_string()),
+            "Float" | "Double" | "Rat" => Some("Real".to_string()),
             "Bool" | "Boolean" => Some("Bool".to_string()),
             "String" | "Str" => Some("String".to_string()),
             other if ontology.concepts.contains_key(other) => Some("Entity".to_string()),
@@ -1147,22 +1184,97 @@ pub(crate) fn map_type_to_smt_opt(
 
 /// Translates a `bil` AST `Expr` into SMT-LIB2 syntax (`OntoLogic/Emitters/SMT.hs::emitFOLToSMT`
 /// + `clif2OntoLogic/verify/smt.py::sentence_to_smtlib2`).
+///
+/// The encoder is untyped, so Rat-ness (needed to pick `/` over `div`) is inferred syntactically
+/// with an empty set of Rat variables; use [`expr_to_smt_with`] to supply the Rat-typed names.
 pub fn expr_to_smt(
     expr: &Expr,
     ontology: &OntologyRegistry,
     entity_var: Option<&str>,
 ) -> Option<String> {
-    expr_to_smt_with_ufs(expr, ontology, entity_var, &BTreeSet::new())
+    let empty = BTreeSet::new();
+    expr_to_smt_with_ufs_and_rats(expr, ontology, entity_var, &empty, &empty, &empty)
+}
+
+/// True when `e` is syntactically known to have type `Rat` (a `Rat`-typed variable in `rats`,
+/// a `rat(..)` call, a `Rat`-returning UF call in `rat_ufs`, a Rat-typed concept field, or
+/// arithmetic/`min`/`max`/`abs`/`let`/`if` over those).
+fn is_rat_expr(
+    e: &Expr,
+    ontology: &OntologyRegistry,
+    rats: &BTreeSet<String>,
+    rat_ufs: &BTreeSet<String>,
+) -> bool {
+    match e {
+        Expr::Var(v) => rats.contains(v),
+        Expr::Call { func, args } => match func.as_str() {
+            "rat" => true,
+            "min" | "max" | "abs" => args.iter().any(|a| is_rat_expr(a, ontology, rats, rat_ufs)),
+            _ => rat_ufs.contains(func),
+        },
+        Expr::Unary { op: UnaryOp::Neg, expr } => is_rat_expr(expr, ontology, rats, rat_ufs),
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+            left,
+            right,
+        } => {
+            is_rat_expr(left, ontology, rats, rat_ufs)
+                || is_rat_expr(right, ontology, rats, rat_ufs)
+        }
+        Expr::FieldAccess { field, .. } => ontology.concepts.values().any(|c| {
+            matches!(c.all_fields.get(field), Some(TypeExpr::Named(n)) if n == "Rat")
+        }),
+        Expr::LetIn { name, value, body } => {
+            let mut inner = rats.clone();
+            if is_rat_expr(value, ontology, rats, rat_ufs) {
+                inner.insert(name.clone());
+            } else {
+                inner.remove(name);
+            }
+            is_rat_expr(body, ontology, &inner, rat_ufs)
+        }
+        Expr::IfFi { branches } => branches.iter().any(|b| match &b.body {
+            GclBody::Expr(x) => is_rat_expr(x, ontology, rats, rat_ufs),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Like [`expr_to_smt`], with the set of variable names known to be `Rat`-typed.
+/// Rat is encoded as SMT `Real` (unbounded; the runtime's i128 overflow is not modelled).
+pub fn expr_to_smt_with(
+    expr: &Expr,
+    ontology: &OntologyRegistry,
+    entity_var: Option<&str>,
+    rats: &BTreeSet<String>,
+) -> Option<String> {
+    let empty = BTreeSet::new();
+    expr_to_smt_with_ufs_and_rats(expr, ontology, entity_var, &empty, rats, &empty)
 }
 
 /// Like [`expr_to_smt`], encoding calls to functions listed in `uf_names` as SMT uninterpreted
 /// function applications `(fn_<name> args...)`.
-#[allow(clippy::only_used_in_recursion)]
 pub fn expr_to_smt_with_ufs(
     expr: &Expr,
     ontology: &OntologyRegistry,
     entity_var: Option<&str>,
     uf_names: &BTreeSet<String>,
+) -> Option<String> {
+    let empty = BTreeSet::new();
+    expr_to_smt_with_ufs_and_rats(expr, ontology, entity_var, uf_names, &empty, &empty)
+}
+
+/// Like [`expr_to_smt`], supplying both uninterpreted function names (`uf_names`) and `Rat`-typed
+/// variable / UF names (`rats`, `rat_ufs`) so `/` lowers to Real `/` rather than integer `div`.
+#[allow(clippy::only_used_in_recursion)]
+pub fn expr_to_smt_with_ufs_and_rats(
+    expr: &Expr,
+    ontology: &OntologyRegistry,
+    entity_var: Option<&str>,
+    uf_names: &BTreeSet<String>,
+    rats: &BTreeSet<String>,
+    rat_ufs: &BTreeSet<String>,
 ) -> Option<String> {
     match expr {
         Expr::Int(v) => {
@@ -1181,15 +1293,24 @@ pub fn expr_to_smt_with_ufs(
         Expr::Str(s) => Some(format!("\"{}\"", s.replace('"', "\"\""))),
         Expr::Var(v) => Some(sanitize_smt_ident(v)),
         Expr::Unary { op, expr: inner } => {
-            let sub = expr_to_smt_with_ufs(inner, ontology, entity_var, uf_names)?;
+            let sub = expr_to_smt_with_ufs_and_rats(
+                inner, ontology, entity_var, uf_names, rats, rat_ufs,
+            )?;
             match op {
                 UnaryOp::Not => Some(format!("(not {})", sub)),
                 UnaryOp::Neg => Some(format!("(- {})", sub)),
             }
         }
         Expr::Binary { op, left, right } => {
-            let l = expr_to_smt_with_ufs(left, ontology, entity_var, uf_names)?;
-            let r = expr_to_smt_with_ufs(right, ontology, entity_var, uf_names)?;
+            let l = expr_to_smt_with_ufs_and_rats(
+                left, ontology, entity_var, uf_names, rats, rat_ufs,
+            )?;
+            let r = expr_to_smt_with_ufs_and_rats(
+                right, ontology, entity_var, uf_names, rats, rat_ufs,
+            )?;
+            let rat_div = matches!(op, BinOp::Div)
+                && (is_rat_expr(left, ontology, rats, rat_ufs)
+                    || is_rat_expr(right, ontology, rats, rat_ufs));
             let smt_op = match op {
                 BinOp::Implies => "=>",
                 BinOp::Iff | BinOp::Eq => "=",
@@ -1203,6 +1324,7 @@ pub fn expr_to_smt_with_ufs(
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
                 BinOp::Mul => "*",
+                BinOp::Div if rat_div => "/",
                 BinOp::Div => "div",
                 BinOp::Mod => "mod",
                 _ => return None,
@@ -1210,7 +1332,9 @@ pub fn expr_to_smt_with_ufs(
             Some(format!("({} {} {})", smt_op, l, r))
         }
         Expr::FieldAccess { base, field } => {
-            let b = expr_to_smt_with_ufs(base, ontology, entity_var, uf_names)?;
+            let b = expr_to_smt_with_ufs_and_rats(
+                base, ontology, entity_var, uf_names, rats, rat_ufs,
+            )?;
             let fid = format!("field_{}", sanitize_smt_ident(field));
             Some(format!("({} {})", fid, b))
         }
@@ -1225,12 +1349,27 @@ pub fn expr_to_smt_with_ufs(
                 QuantifierKind::Forall => "forall",
                 QuantifierKind::Exists | QuantifierKind::Choose => "exists",
             };
+            let mut shadowed_rats;
+            let body_rats = if rats.contains(var) {
+                shadowed_rats = rats.clone();
+                shadowed_rats.remove(var);
+                &shadowed_rats
+            } else {
+                rats
+            };
 
             // Case 1: Concept domain `forall x in Concept : Body(x)` -> guarded relativization (`clif2OntoLogic/verify/smt.py`)
             if let Expr::Var(cname) = &**domain {
                 if ontology.concepts.contains_key(cname) {
                     let cid = sanitize_smt_ident(cname);
-                    let inner = expr_to_smt_with_ufs(body, ontology, Some(&vname), uf_names)?;
+                    let inner = expr_to_smt_with_ufs_and_rats(
+                        body,
+                        ontology,
+                        Some(&vname),
+                        uf_names,
+                        body_rats,
+                        rat_ufs,
+                    )?;
                     let relativized = if matches!(kind, QuantifierKind::Forall) {
                         format!("(=> (is_{} {}) {})", cid, vname, inner)
                     } else {
@@ -1247,9 +1386,15 @@ pub fn expr_to_smt_with_ufs(
                 right,
             } = &**domain
             {
-                let lo = expr_to_smt_with_ufs(left, ontology, entity_var, uf_names)?;
-                let hi = expr_to_smt_with_ufs(right, ontology, entity_var, uf_names)?;
-                let inner = expr_to_smt_with_ufs(body, ontology, entity_var, uf_names)?;
+                let lo = expr_to_smt_with_ufs_and_rats(
+                    left, ontology, entity_var, uf_names, rats, rat_ufs,
+                )?;
+                let hi = expr_to_smt_with_ufs_and_rats(
+                    right, ontology, entity_var, uf_names, rats, rat_ufs,
+                )?;
+                let inner = expr_to_smt_with_ufs_and_rats(
+                    body, ontology, entity_var, uf_names, body_rats, rat_ufs,
+                )?;
                 let guard = format!("(and (>= {} {}) (<= {} {}))", vname, lo, vname, hi);
                 let relativized = if matches!(kind, QuantifierKind::Forall) {
                     format!("(=> {} {})", guard, inner)
@@ -1279,23 +1424,34 @@ pub fn expr_to_smt_with_ufs(
             }
             Some(format!(
                 "(ite {} {} {})",
-                expr_to_smt_with_ufs(&then_b.guard, ontology, entity_var, uf_names)?,
-                expr_to_smt_with_ufs(a, ontology, entity_var, uf_names)?,
-                expr_to_smt_with_ufs(b, ontology, entity_var, uf_names)?
+                expr_to_smt_with_ufs_and_rats(
+                    &then_b.guard,
+                    ontology,
+                    entity_var,
+                    uf_names,
+                    rats,
+                    rat_ufs,
+                )?,
+                expr_to_smt_with_ufs_and_rats(a, ontology, entity_var, uf_names, rats, rat_ufs)?,
+                expr_to_smt_with_ufs_and_rats(b, ontology, entity_var, uf_names, rats, rat_ufs)?
             ))
         }
         Expr::Call { func, args } => {
             if let Some(b) = crate::builtins::BuiltinFn::from_name(func) {
                 let mut smt_args = Vec::with_capacity(args.len());
                 for a in args {
-                    smt_args.push(expr_to_smt_with_ufs(a, ontology, entity_var, uf_names)?);
+                    smt_args.push(expr_to_smt_with_ufs_and_rats(
+                        a, ontology, entity_var, uf_names, rats, rat_ufs,
+                    )?);
                 }
                 return b.to_smt(&smt_args, args);
             }
             if uf_names.contains(func) {
                 let mut smt_args = Vec::with_capacity(args.len());
                 for a in args {
-                    smt_args.push(expr_to_smt_with_ufs(a, ontology, entity_var, uf_names)?);
+                    smt_args.push(expr_to_smt_with_ufs_and_rats(
+                        a, ontology, entity_var, uf_names, rats, rat_ufs,
+                    )?);
                 }
                 let fname = format!("fn_{}", sanitize_smt_ident(func));
                 if smt_args.is_empty() {
@@ -1306,8 +1462,18 @@ pub fn expr_to_smt_with_ufs(
             None
         }
         Expr::LetIn { name, value, body } => {
-            let v = expr_to_smt_with_ufs(value, ontology, entity_var, uf_names)?;
-            let b = expr_to_smt_with_ufs(body, ontology, entity_var, uf_names)?;
+            let v = expr_to_smt_with_ufs_and_rats(
+                value, ontology, entity_var, uf_names, rats, rat_ufs,
+            )?;
+            let mut inner = rats.clone();
+            if is_rat_expr(value, ontology, rats, rat_ufs) {
+                inner.insert(name.clone());
+            } else {
+                inner.remove(name);
+            }
+            let b = expr_to_smt_with_ufs_and_rats(
+                body, ontology, entity_var, uf_names, &inner, rat_ufs,
+            )?;
             Some(format!("(let (({} {})) {})", sanitize_smt_ident(name), v, b))
         }
         _ => None,
@@ -1346,6 +1512,95 @@ mod tests {
             .expect("incremental batch should succeed");
             assert_eq!(verdicts, vec![Verdict::Inconsistent, Verdict::Consistent]);
         }
+    }
+
+    #[test]
+    fn rat_returning_uf_uses_real_division_and_let_shadowing() {
+        let src = r#"
+            fn half_rec(n: Int, x: Rat) -> Rat
+              requires n >= 0
+              ensures  result >= rat(0, 1) || x < rat(0, 1)
+              variant  n
+            =
+              if n == 0 -> x
+              [] n > 0 -> half_rec(n - 1, x / rat(2, 1))
+              fi
+        "#;
+        let prog = crate::parse_source(src).expect("parse");
+        let ont = OntologyRegistry::default();
+        let ufs: BTreeSet<String> = ["half_rec".to_string()].into_iter().collect();
+        let ctx = crate::unfold::UnfoldContext {
+            enclosing_fn: None,
+            recursive_ufs: &ufs,
+        };
+        let params = vec![
+            Param {
+                name: "n".into(),
+                ty: TypeExpr::Named("Int".into()),
+            },
+            Param {
+                name: "x".into(),
+                ty: TypeExpr::Named("Rat".into()),
+            },
+        ];
+
+        // Direct division of a Rat-returning UF call and `let`-bound alias must emit `/`, while
+        // shadowing a `Rat` variable `x` with an `Int` `let` must revert `x / 2` to integer `div`.
+        let uf_call = Expr::Call {
+            func: "half_rec".into(),
+            args: vec![Expr::Var("n".into()), Expr::Var("x".into())],
+        };
+        let rat_ufs: BTreeSet<String> = ["half_rec".to_string()].into_iter().collect();
+        let empty = BTreeSet::new();
+        assert!(is_rat_expr(&uf_call, &ont, &empty, &rat_ufs));
+
+        let vc = Expr::Binary {
+            op: BinOp::And,
+            left: Box::new(Expr::LetIn {
+                name: "z".into(),
+                value: Box::new(uf_call.clone()),
+                body: Box::new(Expr::Binary {
+                    op: BinOp::Ge,
+                    left: Box::new(Expr::Binary {
+                        op: BinOp::Div,
+                        left: Box::new(Expr::Var("z".into())),
+                        right: Box::new(uf_call),
+                    }),
+                    right: Box::new(Expr::Call {
+                        func: "rat".into(),
+                        args: vec![Expr::Int(0), Expr::Int(1)],
+                    }),
+                }),
+            }),
+            right: Box::new(Expr::LetIn {
+                name: "x".into(),
+                value: Box::new(Expr::Int(4)),
+                body: Box::new(Expr::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(Expr::Binary {
+                        op: BinOp::Div,
+                        left: Box::new(Expr::Var("x".into())),
+                        right: Box::new(Expr::Int(2)),
+                    }),
+                    right: Box::new(Expr::Int(2)),
+                }),
+            }),
+        };
+
+        let (smt_term, decls) =
+            vc_to_smt_with_context(&prog, &ont, &params, &vc, &ctx).expect("encode vc");
+        assert!(
+            decls.iter().any(|d| d.name == "half_rec" && d.ret_ty == TypeExpr::Named("Rat".into())),
+            "{decls:?}"
+        );
+        assert!(
+            smt_term.contains("(/ z (fn_half_rec n x))"),
+            "expected Real division on Rat UF and let-bound Rat var:\n{smt_term}"
+        );
+        assert!(
+            smt_term.contains("(div x 2)"),
+            "expected integer div when `let x = 4` shadows Rat param `x`:\n{smt_term}"
+        );
     }
 }
 

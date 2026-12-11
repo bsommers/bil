@@ -2,6 +2,7 @@
 pub enum BilVal {
     Int(i64),
     Float(f64),
+    Rat(Rat),
     Bool(bool),
     Str(String),
     Unit,
@@ -23,6 +24,7 @@ impl fmt::Display for BilVal {
             // Keep the decimal point on whole values (`-3.0`) to match the interpreter.
             BilVal::Float(v) if v.is_finite() && v.fract() == 0.0 => write!(f, "{:.1}", v),
             BilVal::Float(v) => write!(f, "{}", v),
+            BilVal::Rat(v) => write!(f, "{}", v),
             BilVal::Bool(v) => write!(f, "{}", v),
             BilVal::Str(v) => write!(f, "\"{}\"", v),
             BilVal::Unit => write!(f, "()"),
@@ -72,21 +74,25 @@ fn eval_binop(op: &str, l: BilVal, r: BilVal) -> BilVal {
         "<" => match (l, r) {
             (BilVal::Int(a), BilVal::Int(b)) => BilVal::Bool(a < b),
             (BilVal::Float(a), BilVal::Float(b)) => BilVal::Bool(a < b),
+            (BilVal::Rat(a), BilVal::Rat(b)) => BilVal::Bool(a.compare(b).is_lt()),
             _ => panic!("<"),
         },
         "<=" => match (l, r) {
             (BilVal::Int(a), BilVal::Int(b)) => BilVal::Bool(a <= b),
             (BilVal::Float(a), BilVal::Float(b)) => BilVal::Bool(a <= b),
+            (BilVal::Rat(a), BilVal::Rat(b)) => BilVal::Bool(a.compare(b).is_le()),
             _ => panic!("<="),
         },
         ">" => match (l, r) {
             (BilVal::Int(a), BilVal::Int(b)) => BilVal::Bool(a > b),
             (BilVal::Float(a), BilVal::Float(b)) => BilVal::Bool(a > b),
+            (BilVal::Rat(a), BilVal::Rat(b)) => BilVal::Bool(a.compare(b).is_gt()),
             _ => panic!(">"),
         },
         ">=" => match (l, r) {
             (BilVal::Int(a), BilVal::Int(b)) => BilVal::Bool(a >= b),
             (BilVal::Float(a), BilVal::Float(b)) => BilVal::Bool(a >= b),
+            (BilVal::Rat(a), BilVal::Rat(b)) => BilVal::Bool(a.compare(b).is_ge()),
             _ => panic!(">="),
         },
         "in" => match (l, r) {
@@ -122,6 +128,7 @@ fn eval_binop(op: &str, l: BilVal, r: BilVal) -> BilVal {
                 BilVal::Int(a.checked_add(b).expect("Integer addition overflow"))
             }
             (BilVal::Float(a), BilVal::Float(b)) => BilVal::Float(a + b),
+            (BilVal::Rat(a), BilVal::Rat(b)) => BilVal::Rat(a.checked_add(b).unwrap_or_else(|e| panic!("{}", e))),
             (BilVal::Str(a), BilVal::Str(b)) => BilVal::Str(format!("{}{}", a, b)),
             _ => panic!("+"),
         },
@@ -130,6 +137,7 @@ fn eval_binop(op: &str, l: BilVal, r: BilVal) -> BilVal {
                 BilVal::Int(a.checked_sub(b).expect("Integer subtraction overflow"))
             }
             (BilVal::Float(a), BilVal::Float(b)) => BilVal::Float(a - b),
+            (BilVal::Rat(a), BilVal::Rat(b)) => BilVal::Rat(a.checked_sub(b).unwrap_or_else(|e| panic!("{}", e))),
             _ => panic!("-"),
         },
         "*" => match (l, r) {
@@ -137,6 +145,7 @@ fn eval_binop(op: &str, l: BilVal, r: BilVal) -> BilVal {
                 BilVal::Int(a.checked_mul(b).expect("Integer multiplication overflow"))
             }
             (BilVal::Float(a), BilVal::Float(b)) => BilVal::Float(a * b),
+            (BilVal::Rat(a), BilVal::Rat(b)) => BilVal::Rat(a.checked_mul(b).unwrap_or_else(|e| panic!("{}", e))),
             _ => panic!("*"),
         },
         "/" => match (l, r) {
@@ -144,6 +153,7 @@ fn eval_binop(op: &str, l: BilVal, r: BilVal) -> BilVal {
                 BilVal::Int(a.checked_div_euclid(b).expect("Division by zero or overflow"))
             }
             (BilVal::Float(a), BilVal::Float(b)) => BilVal::Float(a / b),
+            (BilVal::Rat(a), BilVal::Rat(b)) => BilVal::Rat(a.checked_div(b).unwrap_or_else(|e| panic!("{}", e))),
             _ => panic!("/"),
         },
         "%" => match (l, r) {

@@ -8,6 +8,7 @@ use std::rc::Rc;
 pub enum Value {
     Int(i64),
     Float(f64),
+    Rat(crate::rat::Rat),
     Bool(bool),
     Str(String),
     Unit,
@@ -31,6 +32,7 @@ impl fmt::Display for Value {
         match self {
             Value::Int(v) => write!(f, "{}", v),
             Value::Float(v) => write!(f, "{}", crate::expr_utils::format_float(*v)),
+            Value::Rat(v) => write!(f, "{}", v),
             Value::Bool(v) => write!(f, "{}", v),
             Value::Str(v) => write!(f, "\"{}\"", v),
             Value::Unit => write!(f, "()"),

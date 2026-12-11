@@ -16,7 +16,13 @@
 //!   propagating tight single-variable constant bounds (`x >= c /\ x <= c => x = c`), injecting
 //!   Euclidean `div`/`mod` range axioms, splitting negated equalities, and proving linear integer
 //!   unsatisfiability via exact Fourier-Motzkin elimination (`i128`).
+//! - Real-arithmetic (`QF_LRA`) theory lemmas use the same rule names but are decided over exact
+//!   rationals (`Rat`, checked `i128`): the sort of every atom comes from the script's
+//!   declarations, `Real` atoms get strictness-aware Fourier-Motzkin with *no* integer
+//!   tightening (`x > 0 /\ x < 1` is satisfiable), and a lemma that mixes `Int` and `Real`
+//!   variables in one literal (`to_real`) is rejected, so the `unsat` is downgraded to `unknown`.
 
+use crate::rational::Rat;
 use crate::smt::{parse_sexprs, SExpr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -149,7 +155,20 @@ struct CheckedStep {
     hypotheses: BTreeSet<Term>,
 }
 
+/// Arithmetic sort of a declared symbol (constant or function result).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymSort {
+    Int,
+    Real,
+    /// Any other sort (`Bool`, `String`, uninterpreted): arithmetic over it is treated as opaque
+    /// integer-like terms, exactly as before `Real` support.
+    Other,
+    /// A name declared with conflicting sorts: lemmas that mention it are not checked.
+    Conflict,
+}
+
 struct ProofEnv {
+    sorts: BTreeMap<String, SymSort>,
     script_asserts_false: bool,
     expr_bindings: BTreeMap<String, Term>,
     proof_bindings: BTreeMap<String, CheckedStep>,
@@ -200,6 +219,17 @@ pub fn check_z3_proof_batch(
     };
 
     let script_asserts_false = script_explicitly_asserts_false(smt2_script);
+    let mut sorts = collect_symbol_sorts(smt2_script);
+    // `z3` declares fresh symbols (`z3name!0`) ahead of the proof; script declarations win.
+    for form in &forms {
+        record_declaration(form, &mut sorts, false);
+        // `z3` wraps its answer: `((declare-fun z3name!0 () Real) (proof ...))`.
+        if let SExpr::List(inner) = form {
+            for f in inner {
+                record_declaration(f, &mut sorts, false);
+            }
+        }
+    }
     let mut proof_nodes = Vec::new();
     for form in &forms {
         collect_proof_blocks(form, &mut proof_nodes);
@@ -217,6 +247,7 @@ pub fn check_z3_proof_batch(
 
     for pnode in proof_nodes {
         let mut env = ProofEnv {
+            sorts: sorts.clone(),
             script_asserts_false,
             expr_bindings: BTreeMap::new(),
             proof_bindings: BTreeMap::new(),
@@ -244,6 +275,60 @@ pub fn check_z3_proof_batch(
         steps: total_steps,
         theory_lemmas: total_th,
     })
+}
+
+fn sort_of_name(name: &str) -> SymSort {
+    match name {
+        "Int" => SymSort::Int,
+        "Real" => SymSort::Real,
+        _ => SymSort::Other,
+    }
+}
+
+/// Records `declare-const` / `declare-fun` / `define-fun` / `define-const` sorts. A name declared
+/// twice with different sorts in the script is marked `Conflict`, which makes any lemma that
+/// mentions it unverifiable. With `overwrite == false` (declarations printed in the proof output)
+/// the script's own declaration always wins.
+fn record_declaration(form: &SExpr, sorts: &mut BTreeMap<String, SymSort>, overwrite: bool) {
+    let SExpr::List(items) = form else {
+        return;
+    };
+    let (name, sort) = match items.as_slice() {
+        [SExpr::Atom(c), SExpr::Atom(n), SExpr::Atom(srt)] if c == "declare-const" => {
+            (n, sort_of_name(srt))
+        }
+        [SExpr::Atom(c), SExpr::Atom(n), _, SExpr::Atom(srt)] if c == "declare-fun" => {
+            (n, sort_of_name(srt))
+        }
+        [SExpr::Atom(c), SExpr::Atom(n), SExpr::Atom(srt), _] if c == "define-const" => {
+            (n, sort_of_name(srt))
+        }
+        [SExpr::Atom(c), SExpr::Atom(n), _, SExpr::Atom(srt), _] if c == "define-fun" => {
+            (n, sort_of_name(srt))
+        }
+        _ => return,
+    };
+    match sorts.get(name) {
+        Some(prev) if *prev != sort => {
+            if overwrite {
+                sorts.insert(name.clone(), SymSort::Conflict);
+            }
+        }
+        Some(_) => {}
+        None => {
+            sorts.insert(name.clone(), sort);
+        }
+    }
+}
+
+fn collect_symbol_sorts(smt2_script: &str) -> BTreeMap<String, SymSort> {
+    let mut sorts = BTreeMap::new();
+    if let Some(forms) = parse_sexprs(smt2_script) {
+        for f in &forms {
+            record_declaration(f, &mut sorts, true);
+        }
+    }
+    sorts
 }
 
 fn script_explicitly_asserts_false(smt2_script: &str) -> bool {
@@ -444,7 +529,7 @@ fn check_indexed_rule(
         let (prems, hyps) = eval_subproofs(sub_slice, env)?;
         if head_atoms[2] == "arith" {
             env.theory_lemmas_checked += 1;
-            verify_arith_th_lemma(&prems, &concl)?;
+            verify_arith_th_lemma(&prems, &concl, &env.sorts)?;
         }
         return Ok(CheckedStep {
             conclusion: concl,
@@ -1250,7 +1335,11 @@ fn lit_to_le_zero_branches(
     }
 }
 
-fn verify_arith_th_lemma(prems: &[Term], concl: &Term) -> Result<(), ProofCheckError> {
+fn verify_arith_th_lemma(
+    prems: &[Term],
+    concl: &Term,
+    sorts: &BTreeMap<String, SymSort>,
+) -> Result<(), ProofCheckError> {
     let mut ref_lits: Vec<Term> = prems.to_vec();
     if concl.is_false() {
         // Premises alone must be inconsistent.
@@ -1269,11 +1358,415 @@ fn verify_arith_th_lemma(prems: &[Term], concl: &Term) -> Result<(), ProofCheckE
         ref_lits.push(concl.negate());
     }
 
+    // Partition the (negated-lemma) literals by arithmetic sort. Integer and real literals share no
+    // variables, so their conjunction is unsatisfiable iff one of the two parts is.
+    let mut int_lits: Vec<Term> = Vec::new();
+    let mut real_lits: Vec<Term> = Vec::new();
+    let mut saw_real = false;
+    for lit in &ref_lits {
+        match literal_sort(lit, sorts) {
+            LitSort::Neutral => {
+                int_lits.push(lit.clone());
+                real_lits.push(lit.clone());
+            }
+            LitSort::Int => int_lits.push(lit.clone()),
+            LitSort::Real => {
+                saw_real = true;
+                real_lits.push(lit.clone());
+            }
+            LitSort::Mixed => {
+                return Err(ProofCheckError::InvalidTheoryLemma(format!(
+                    "literal `{}` mixes Int and Real terms (to_real); mixed arithmetic lemmas are not checked",
+                    lit
+                )));
+            }
+        }
+    }
+    if !saw_real {
+        return verify_int_lemma(&ref_lits, concl);
+    }
+    if verify_real_lits(&real_lits)? {
+        return Ok(());
+    }
+    // The real part is satisfiable on its own; the lemma may still follow from the integer part.
+    if verify_int_lemma(&int_lits, concl).is_ok() {
+        return Ok(());
+    }
+    Err(ProofCheckError::InvalidTheoryLemma(format!(
+        "real arithmetic theory lemma conclusion `{}` not entailed by premises",
+        concl
+    )))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LitSort {
+    /// Only numerals / booleans: compatible with either theory.
+    Neutral,
+    Int,
+    Real,
+    Mixed,
+}
+
+fn join_lit_sort(a: LitSort, b: LitSort) -> LitSort {
+    match (a, b) {
+        (LitSort::Neutral, x) | (x, LitSort::Neutral) => x,
+        (x, y) if x == y => x,
+        _ => LitSort::Mixed,
+    }
+}
+
+/// Arithmetic sort of a term: decimal literals and `Real`-declared symbols are `Real`,
+/// `Int`-declared symbols are `Int`, integer numerals are `Neutral`, `to_real` / `to_int` /
+/// `is_int` force `Mixed`, and undeclared symbols default to `Int` (the pre-existing behaviour
+/// for opaque integer terms).
+fn term_sort(t: &Term, sorts: &BTreeMap<String, SymSort>) -> LitSort {
+    match t {
+        Term::Atom(a) => {
+            if a == "true" || a == "false" {
+                return LitSort::Neutral;
+            }
+            if Rat::is_decimal_literal(a) {
+                return LitSort::Real;
+            }
+            if a.parse::<i128>().is_ok() {
+                return LitSort::Neutral;
+            }
+            match sorts.get(a) {
+                Some(SymSort::Real) => LitSort::Real,
+                Some(SymSort::Int) | Some(SymSort::Other) | None => LitSort::Int,
+                Some(SymSort::Conflict) => LitSort::Mixed,
+            }
+        }
+        Term::App(items) => {
+            let Some(Term::Atom(head)) = items.first() else {
+                return LitSort::Mixed;
+            };
+            match head.as_str() {
+                "to_real" | "to_int" | "is_int" => LitSort::Mixed,
+                "/" => LitSort::Real,
+                "+" | "-" | "*" | "ite" | "div" | "mod" | "abs" => {
+                    // `ite` and the others: join over the value-carrying arguments.
+                    let args = if head == "ite" {
+                        items.get(2..).unwrap_or(&[])
+                    } else {
+                        items.get(1..).unwrap_or(&[])
+                    };
+                    args.iter()
+                        .map(|a| term_sort(a, sorts))
+                        .fold(LitSort::Neutral, join_lit_sort)
+                }
+                "not" | "and" | "or" | "=>" | "=" | "distinct" | "<" | "<=" | ">" | ">=" => {
+                    items[1..]
+                        .iter()
+                        .map(|a| term_sort(a, sorts))
+                        .fold(LitSort::Neutral, join_lit_sort)
+                }
+                other => match sorts.get(other) {
+                    Some(SymSort::Real) => LitSort::Real,
+                    Some(SymSort::Conflict) => LitSort::Mixed,
+                    _ => LitSort::Int,
+                },
+            }
+        }
+    }
+}
+
+fn literal_sort(lit: &Term, sorts: &BTreeMap<String, SymSort>) -> LitSort {
+    term_sort(lit, sorts)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exact rational (QF_LRA) lemma checking
+// ---------------------------------------------------------------------------------------------
+
+/// Linear real expression `sum_k coeffs[k] * term_k + constant` over exact rationals.
+type RLinMap = BTreeMap<Term, Rat>;
+
+/// `sum coeffs + constant  (<= | <)  0`.
+type RIneq = (RLinMap, Rat, bool);
+
+fn parse_real_linear(t: &Term) -> Option<(RLinMap, Rat)> {
+    let opaque = |t: &Term| {
+        let mut m = BTreeMap::new();
+        m.insert(t.clone(), Rat::ONE);
+        Some((m, Rat::ZERO))
+    };
+    match t {
+        Term::Atom(a) => match Rat::parse_decimal(a) {
+            Some(r) => Some((BTreeMap::new(), r)),
+            None if Rat::is_decimal_literal(a) || a.parse::<i128>().is_ok() => None,
+            None => opaque(t),
+        },
+        Term::App(items) => {
+            let Some(Term::Atom(op)) = items.first() else {
+                return opaque(t);
+            };
+            let add_into = |acc: &mut RLinMap, m: RLinMap, k: &Rat| -> Option<()> {
+                for (v, c) in m {
+                    let scaled = c.mul(k)?;
+                    let next = match acc.get(&v) {
+                        Some(prev) => prev.add(&scaled)?,
+                        None => scaled,
+                    };
+                    if next.is_zero() {
+                        acc.remove(&v);
+                    } else {
+                        acc.insert(v, next);
+                    }
+                }
+                Some(())
+            };
+            match (op.as_str(), items.len()) {
+                ("-", 2) => {
+                    let (m, c) = parse_real_linear(&items[1])?;
+                    let mut acc = BTreeMap::new();
+                    add_into(&mut acc, m, &Rat::from_int(-1))?;
+                    Some((acc, c.neg()?))
+                }
+                ("-", n) if n >= 3 => {
+                    let (m0, c0) = parse_real_linear(&items[1])?;
+                    let mut acc = BTreeMap::new();
+                    add_into(&mut acc, m0, &Rat::ONE)?;
+                    let mut cst = c0;
+                    for arg in &items[2..] {
+                        let (m, c) = parse_real_linear(arg)?;
+                        add_into(&mut acc, m, &Rat::from_int(-1))?;
+                        cst = cst.sub(&c)?;
+                    }
+                    Some((acc, cst))
+                }
+                ("+", n) if n >= 2 => {
+                    let mut acc = BTreeMap::new();
+                    let mut cst = Rat::ZERO;
+                    for arg in &items[1..] {
+                        let (m, c) = parse_real_linear(arg)?;
+                        add_into(&mut acc, m, &Rat::ONE)?;
+                        cst = cst.add(&c)?;
+                    }
+                    Some((acc, cst))
+                }
+                ("*", 3) => {
+                    let (m1, c1) = parse_real_linear(&items[1])?;
+                    let (m2, c2) = parse_real_linear(&items[2])?;
+                    if m1.is_empty() {
+                        let mut acc = BTreeMap::new();
+                        add_into(&mut acc, m2, &c1)?;
+                        Some((acc, c1.mul(&c2)?))
+                    } else if m2.is_empty() {
+                        let mut acc = BTreeMap::new();
+                        add_into(&mut acc, m1, &c2)?;
+                        Some((acc, c1.mul(&c2)?))
+                    } else {
+                        opaque(t) // nonlinear product: an uninterpreted real term
+                    }
+                }
+                ("/", 3) => {
+                    let (m1, c1) = parse_real_linear(&items[1])?;
+                    let (m2, c2) = parse_real_linear(&items[2])?;
+                    if !m2.is_empty() || c2.is_zero() {
+                        return opaque(t);
+                    }
+                    let inv = Rat::ONE.div(&c2)?;
+                    let mut acc = BTreeMap::new();
+                    add_into(&mut acc, m1, &inv)?;
+                    Some((acc, c1.mul(&inv)?))
+                }
+                _ => opaque(t),
+            }
+        }
+    }
+}
+
+/// Converts a (possibly negated) comparison literal into disjunctive branches of real
+/// inequalities `sum + c (<= | <) 0`, with strictness tracked exactly (no integer `+1`).
+fn lit_to_real_branches(mut lit: &Term) -> Option<Vec<Vec<RIneq>>> {
+    let mut negated = false;
+    while let Term::App(items) = lit {
+        if items.len() == 2 && items[0] == Term::Atom("not".into()) {
+            negated = !negated;
+            lit = &items[1];
+        } else {
+            break;
+        }
+    }
+    let trivially_false = vec![vec![(BTreeMap::new(), Rat::ONE, false)]]; // 1 <= 0
+    if lit.is_true() {
+        return Some(if negated { trivially_false } else { vec![vec![]] });
+    }
+    if lit.is_false() {
+        return Some(if negated { vec![vec![]] } else { trivially_false });
+    }
+    let (op, lhs, rhs) = lit.binary_parts()?;
+    let (m1, c1) = parse_real_linear(lhs)?;
+    let (m2, c2) = parse_real_linear(rhs)?;
+    let mut diff: RLinMap = m1;
+    for (k, v) in m2 {
+        let next = match diff.get(&k) {
+            Some(prev) => prev.sub(&v)?,
+            None => v.neg()?,
+        };
+        if next.is_zero() {
+            diff.remove(&k);
+        } else {
+            diff.insert(k, next);
+        }
+    }
+    let dc = c1.sub(&c2)?;
+    let neg = |m: &RLinMap| -> Option<RLinMap> {
+        m.iter().map(|(k, v)| Some((k.clone(), v.neg()?))).collect()
+    };
+    let (dm, dcst) = (diff.clone(), dc);
+    let (nm, ncst) = (neg(&diff)?, dc.neg()?);
+    // d = lhs - rhs. `<=`: d <= 0; `<`: d < 0; `>=`: -d <= 0; `>`: -d < 0.
+    Some(match (negated, op) {
+        (false, "<=") | (true, ">") => vec![vec![(dm, dcst, false)]],
+        (false, "<") | (true, ">=") => vec![vec![(dm, dcst, true)]],
+        (false, ">=") | (true, "<") => vec![vec![(nm, ncst, false)]],
+        (false, ">") | (true, "<=") => vec![vec![(nm, ncst, true)]],
+        (false, "=") | (true, "distinct") => {
+            vec![vec![(dm, dcst, false), (nm, ncst, false)]]
+        }
+        (false, "distinct") | (true, "=") => {
+            vec![vec![(dm, dcst, true)], vec![(nm, ncst, true)]]
+        }
+        _ => return None,
+    })
+}
+
+const MAX_REAL_LEMMA_BRANCHES: usize = 4096;
+
+/// `Ok(true)` when the conjunction of `lits` is refuted over the reals, `Ok(false)` when the
+/// checker could not refute it (the lemma is not established), `Err` for unrecognized literals.
+fn verify_real_lits(lits: &[Term]) -> Result<bool, ProofCheckError> {
+    let mut branches: Vec<Vec<RIneq>> = vec![Vec::new()];
+    for lit in lits {
+        let Some(lit_bs) = lit_to_real_branches(lit) else {
+            return Err(ProofCheckError::InvalidTheoryLemma(format!(
+                "unrecognized or overflowing real arithmetic literal `{}`",
+                lit
+            )));
+        };
+        let mut next = Vec::with_capacity(branches.len() * lit_bs.len());
+        for b1 in &branches {
+            for b2 in &lit_bs {
+                let mut combined = b1.clone();
+                combined.extend(b2.iter().cloned());
+                next.push(combined);
+            }
+        }
+        if next.len() > MAX_REAL_LEMMA_BRANCHES {
+            return Err(ProofCheckError::InvalidTheoryLemma(
+                "too many disjunctive branches in real arithmetic lemma".into(),
+            ));
+        }
+        branches = next;
+    }
+    for b in branches {
+        match real_fourier_motzkin_unsat(b) {
+            Some(true) => {}
+            Some(false) | None => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Fourier-Motzkin over exact rationals with exact strictness. `Some(true)`: the system is
+/// unsatisfiable over the reals; `Some(false)`: it is satisfiable (FM is complete over the
+/// reals); `None`: arithmetic overflow or size limit (treated as "not refuted").
+fn real_fourier_motzkin_unsat(ineqs: Vec<RIneq>) -> Option<bool> {
+    const MAX_ROWS: usize = 20_000;
+    let mut rows: Vec<RIneq> = ineqs;
+    loop {
+        // Ground rows decide immediately: `c <= 0` fails iff c > 0; `c < 0` fails iff c >= 0.
+        let mut remaining: Vec<RIneq> = Vec::with_capacity(rows.len());
+        for (m, c, strict) in rows {
+            if m.is_empty() {
+                let violated = match c.signum() {
+                    1 => true,
+                    0 => strict,
+                    _ => false,
+                };
+                if violated {
+                    return Some(true);
+                }
+            } else {
+                remaining.push((m, c, strict));
+            }
+        }
+        rows = remaining;
+        if rows.len() > MAX_ROWS {
+            return None;
+        }
+        // Eliminate the variable producing the fewest new rows.
+        let mut counts: BTreeMap<&Term, (usize, usize)> = BTreeMap::new();
+        for (m, _, _) in &rows {
+            for (k, v) in m {
+                let e = counts.entry(k).or_insert((0, 0));
+                if v.signum() > 0 {
+                    e.0 += 1;
+                } else {
+                    e.1 += 1;
+                }
+            }
+        }
+        let Some(var) = counts
+            .iter()
+            .min_by(|(k1, (p1, n1)), (k2, (p2, n2))| {
+                (p1.saturating_mul(*n1), *k1).cmp(&(p2.saturating_mul(*n2), *k2))
+            })
+            .map(|(k, _)| (*k).clone())
+        else {
+            return Some(false);
+        };
+        let mut pos: Vec<(Rat, RLinMap, Rat, bool)> = Vec::new();
+        let mut negs: Vec<(Rat, RLinMap, Rat, bool)> = Vec::new();
+        let mut next_rows: Vec<RIneq> = Vec::new();
+        for (mut m, c, strict) in rows {
+            match m.remove(&var) {
+                Some(a) if a.signum() > 0 => pos.push((a, m, c, strict)),
+                Some(a) => negs.push((a.neg()?, m, c, strict)),
+                None => next_rows.push((m, c, strict)),
+            }
+        }
+        // pos:  a_p v + rest_p + c_p (<=|<) 0 ;  negs:  -a_n v + rest_n + c_n (<=|<) 0.
+        // Combine: a_n * pos + a_p * negs  eliminates v.
+        for (a_p, m_p, c_p, s_p) in &pos {
+            for (a_n, m_n, c_n, s_n) in &negs {
+                let mut comb: RLinMap = BTreeMap::new();
+                for (k, v) in m_p {
+                    comb.insert(k.clone(), v.mul(a_n)?);
+                }
+                for (k, v) in m_n {
+                    let t = v.mul(a_p)?;
+                    let next = match comb.get(k) {
+                        Some(prev) => prev.add(&t)?,
+                        None => t,
+                    };
+                    if next.is_zero() {
+                        comb.remove(k);
+                    } else {
+                        comb.insert(k.clone(), next);
+                    }
+                }
+                comb.retain(|_, v| !v.is_zero());
+                let c = c_p.mul(a_n)?.add(&c_n.mul(a_p)?)?;
+                next_rows.push((comb, c, *s_p || *s_n));
+                if next_rows.len() > MAX_ROWS {
+                    return None;
+                }
+            }
+        }
+        rows = next_rows;
+    }
+}
+
+/// Integer lemma check (Fourier-Motzkin with GCD tightening): every branch must be refuted.
+fn verify_int_lemma(ref_lits: &[Term], concl: &Term) -> Result<(), ProofCheckError> {
     // Extract single-variable constant equalities implied by `x >= c` and `x <= c`
     let mut lower_bounds: BTreeMap<Term, i128> = BTreeMap::new();
     let mut upper_bounds: BTreeMap<Term, i128> = BTreeMap::new();
     let empty_subs = BTreeMap::new();
-    for lit in &ref_lits {
+    for lit in ref_lits {
         if let Some(branches) = lit_to_le_zero_branches(lit, &empty_subs) {
             if branches.len() == 1 {
                 for (m, c) in &branches[0] {
@@ -1307,7 +1800,7 @@ fn verify_arith_th_lemma(prems: &[Term], concl: &Term) -> Result<(), ProofCheckE
     }
 
     let mut branches: Vec<Vec<(LinMap, i128)>> = vec![Vec::new()];
-    for lit in &ref_lits {
+    for lit in ref_lits {
         let Some(lit_bs) = lit_to_le_zero_branches(lit, &const_subs) else {
             return Err(ProofCheckError::InvalidTheoryLemma(format!(
                 "non-linear or unrecognized arithmetic literal `{}`",
@@ -1594,6 +2087,147 @@ mod tests {
         assert!(matches!(
             check_z3_proof(script, bad_mp),
             Err(ProofCheckError::RuleViolation { ref rule, .. }) if rule == "mp"
+        ));
+    }
+
+    fn forged_lemma_proof(lemma: &str, units: &[&str]) -> String {
+        format!(
+            "unsat\n((proof (unit-resolution ((_ th-lemma arith farkas 1 1) {}) {} false)))\n",
+            lemma,
+            units
+                .iter()
+                .map(|u| format!("(asserted {})", u))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    }
+
+    #[test]
+    fn checks_real_z3_proofs_for_lra() {
+        if find_solver_binary("z3").is_none() {
+            return;
+        }
+        let decl = "(set-logic ALL)\n(declare-const x Real)\n(declare-const y Real)\n(declare-const z Real)\n";
+        let bodies = [
+            "(assert (< x y))\n(assert (< y x))\n",
+            "(assert (> x 0.0))\n(assert (< x 1.0))\n(assert (> (* 2.0 x) 2.0))\n",
+            "(assert (= (+ x y) 3.0))\n(assert (<= x 1.0))\n(assert (<= y (/ 1.0 2.0)))\n",
+            "(assert (or (< x 0.0) (> x 2.0)))\n(assert (>= x 1.0))\n(assert (<= x 1.5))\n",
+            "(assert (distinct x 1.0))\n(assert (>= x 1.0))\n(assert (<= x 1.0))\n",
+            "(assert (> (ite (< x y) x y) 5.0))\n(assert (< x 5.0))\n(assert (< y 5.0))\n",
+            "(assert (< x y))\n(assert (< y z))\n(assert (<= z x))\n",
+            "(assert (= (* 3.0 x) 1.0))\n(assert (= (* 3.0 y) 2.0))\n(assert (> (+ x y) 1.0))\n",
+        ];
+        let mut total_lemmas = 0usize;
+        for body in bodies {
+            let script = format!("{}{}(check-sat)\n", decl, body);
+            let res = run_smt_prover(Prover::Z3, &script);
+            assert_eq!(res.verdict, Verdict::Inconsistent, "{}", script);
+            assert!(res.detail.contains("proof checked"), "{}: {}", script, res.detail);
+            let summary = verify_z3_unsat_script(&script, |ps| run_smt_prover(Prover::Z3, ps))
+                .unwrap_or_else(|e| panic!("{}\n{}", script, e));
+            total_lemmas += summary.theory_lemmas;
+        }
+        assert!(total_lemmas >= 6, "real th-lemmas were checked, got {}", total_lemmas);
+        // Independent Int and Real constants in one script: the Int lemma is still checked as Int.
+        let mixed = "(set-logic ALL)\n(declare-const n Int)\n(declare-const x Real)\n(assert (> n 0))\n(assert (< n 1))\n(assert (> x 0.0))\n(check-sat)\n";
+        let res = run_smt_prover(Prover::Z3, mixed);
+        assert_eq!(res.verdict, Verdict::Inconsistent);
+        assert!(res.detail.contains("proof checked"), "{}", res.detail);
+    }
+
+    #[test]
+    fn real_theory_lemmas_are_checked_over_rationals_not_integers() {
+        let real = "(set-logic ALL)\n(declare-const x Real)\n(declare-const y Real)\n(assert (> x 0.0))\n(check-sat)\n";
+        let int = "(set-logic ALL)\n(declare-const x Int)\n(assert (> x 0))\n(check-sat)\n";
+
+        // `x <= 0 \/ x >= 1` is a theorem over Int (no integer strictly between 0 and 1) but not
+        // over Real: the same forged lemma is accepted for Int and rejected for Real.
+        let int_ok = forged_lemma_proof("(or (<= x 0) (>= x 1))", &["(not (<= x 0))", "(not (>= x 1))"]);
+        assert!(check_z3_proof(int, &int_ok).is_ok());
+        let real_bad =
+            forged_lemma_proof("(or (<= x 0.0) (>= x 1.0))", &["(not (<= x 0.0))", "(not (>= x 1.0))"]);
+        assert!(matches!(
+            check_z3_proof(real, &real_bad),
+            Err(ProofCheckError::InvalidTheoryLemma(_))
+        ));
+
+        // Strictness confusion: `x < 1 \/ x > 1` is false at x = 1.
+        let strict = forged_lemma_proof("(or (< x 1.0) (> x 1.0))", &["(not (< x 1.0))", "(not (> x 1.0))"]);
+        assert!(matches!(
+            check_z3_proof(real, &strict),
+            Err(ProofCheckError::InvalidTheoryLemma(_))
+        ));
+        // ... and `x < y \/ y < x` is false at x = y, while the non-strict dual is a theorem.
+        let bad_total = forged_lemma_proof("(or (< x y) (< y x))", &["(not (< x y))", "(not (< y x))"]);
+        assert!(matches!(
+            check_z3_proof(real, &bad_total),
+            Err(ProofCheckError::InvalidTheoryLemma(_))
+        ));
+        let good_total = forged_lemma_proof("(or (<= x y) (<= y x))", &["(not (<= x y))", "(not (<= y x))"]);
+        assert!(check_z3_proof(real, &good_total).is_ok());
+
+        // Wrong rational constant: x >= 1/2 and x <= 1/3 is unsat, but x >= 1/3 and x <= 1/2 is not.
+        let good_q = forged_lemma_proof(
+            "(or (< x (/ 1.0 2.0)) (> x (/ 1.0 3.0)))",
+            &["(not (< x (/ 1.0 2.0)))", "(not (> x (/ 1.0 3.0)))"],
+        );
+        assert!(check_z3_proof(real, &good_q).is_ok());
+        let bad_q = forged_lemma_proof(
+            "(or (< x (/ 1.0 3.0)) (> x (/ 1.0 2.0)))",
+            &["(not (< x (/ 1.0 3.0)))", "(not (> x (/ 1.0 2.0)))"],
+        );
+        assert!(matches!(
+            check_z3_proof(real, &bad_q),
+            Err(ProofCheckError::InvalidTheoryLemma(_))
+        ));
+
+        // Scaling and cancellation: 2x + 2y <= 1 /\ x + y >= 1 is unsat, 2x + 2y <= 2 /\ x + y >= 1 is not.
+        let good_scale = forged_lemma_proof(
+            "(or (> (+ (* 2.0 x) (* 2.0 y)) 1.0) (< (+ x y) 1.0))",
+            &["(not (> (+ (* 2.0 x) (* 2.0 y)) 1.0))", "(not (< (+ x y) 1.0))"],
+        );
+        assert!(check_z3_proof(real, &good_scale).is_ok());
+        let bad_scale = forged_lemma_proof(
+            "(or (> (+ (* 2.0 x) (* 2.0 y)) 2.0) (< (+ x y) 1.0))",
+            &["(not (> (+ (* 2.0 x) (* 2.0 y)) 2.0))", "(not (< (+ x y) 1.0))"],
+        );
+        assert!(matches!(
+            check_z3_proof(real, &bad_scale),
+            Err(ProofCheckError::InvalidTheoryLemma(_))
+        ));
+
+        // Mixed Int/Real literal (`to_real`) is not checked, so a true lemma is still rejected.
+        let mixed = "(set-logic ALL)\n(declare-const n Int)\n(declare-const x Real)\n(assert (> x 0.0))\n(check-sat)\n";
+        let to_real = forged_lemma_proof(
+            "(or (<= (to_real n) 0.0) (> (to_real n) 0.0))",
+            &["(not (<= (to_real n) 0.0))", "(not (> (to_real n) 0.0))"],
+        );
+        assert!(matches!(
+            check_z3_proof(mixed, &to_real),
+            Err(ProofCheckError::InvalidTheoryLemma(_))
+        ));
+
+        // A name declared with both sorts cannot be classified, so lemmas over it are rejected.
+        let conflicted = "(set-logic ALL)\n(declare-const x Int)\n(push 1)\n(declare-const x Real)\n(assert (> x 0.0))\n(check-sat)\n";
+        let conflicted_lemma =
+            forged_lemma_proof("(or (<= x 0) (>= x 1))", &["(not (<= x 0))", "(not (>= x 1))"]);
+        assert!(matches!(
+            check_z3_proof(conflicted, &conflicted_lemma),
+            Err(ProofCheckError::InvalidTheoryLemma(_))
+        ));
+
+        // A literal too large for exact i128 rationals is rejected rather than approximated.
+        let huge = forged_lemma_proof(
+            "(or (<= x 100000000000000000000000000000000000000000.0) (>= x 0.0))",
+            &[
+                "(not (<= x 100000000000000000000000000000000000000000.0))",
+                "(not (>= x 0.0))",
+            ],
+        );
+        assert!(matches!(
+            check_z3_proof(real, &huge),
+            Err(ProofCheckError::InvalidTheoryLemma(_))
         ));
     }
 }

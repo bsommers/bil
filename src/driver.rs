@@ -38,8 +38,31 @@ pub fn build_native_source(src: &str, output_bin: &Path) -> Result<NativeBuildRe
     codegen::compile_native_binary(&ir.lir, &ir.hir, output_bin)
 }
 
+/// Verus/vstd has no exact rational type, and mapping `Rat` to `f64` would be unsound, so
+/// programs that use `Rat` (the type, or the `rat`/`num`/`den` builtins) are rejected.
+fn reject_rat_for_verus(src: &str) -> Result<(), String> {
+    let toks = lexer::tokenize(src).map_err(|e| e.to_string())?;
+    for (i, t) in toks.iter().enumerate() {
+        let uses_rat = match &t.token {
+            lexer::Token::Ident(n) if n == "Rat" => true,
+            lexer::Token::Ident(n) if matches!(n.as_str(), "rat" | "num" | "den") => {
+                matches!(toks.get(i + 1).map(|n| &n.token), Some(lexer::Token::LParen))
+            }
+            _ => false,
+        };
+        if uses_rat {
+            return Err(format!(
+                "emit-verus does not support the exact rational type `Rat` (line {}): Verus/vstd has no rational type and emitting f64 would be unsound",
+                t.span.line
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn emit_verus_source(src: &str) -> Result<String, String> {
     let (program, ontology, _) = check_source(src)?;
+    reject_rat_for_verus(src)?;
     Ok(verus::emit_verus_rust(&program, &ontology))
 }
 

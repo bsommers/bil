@@ -390,3 +390,112 @@ fn test_differential_range_cap_is_an_error_in_every_backend() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+const RAT_PROGRAM: &str = r#"
+    fn tax(amount: Rat, rate: Rat) -> Rat
+        requires amount >= rat(0, 1)
+        ensures result >= rat(0, 1)
+    = amount * rate
+
+    let half = rat(1, 2)
+    let third = rat(1, 3)
+    let sum = half + third
+    let diff = third - half
+    let prod = half * third
+    let quot = half / third
+    let neg = -half
+    let norm_a = rat(2, 4)
+    let norm_b = rat(1, -2)
+    let norm_c = rat(0, -7)
+    let big = rat(9223372036854775807, 1) * rat(9223372036854775807, 1)
+    let lt = third < half
+    let ge = third >= half
+    let eq = rat(2, 4) == half
+    let ne = rat(2, 4) != half
+    let lo = min(half, third)
+    let hi = max(half, third)
+    let mag = abs(diff)
+    let numer = num(sum)
+    let denom = den(sum)
+    let t = tax(rat(1999, 100), rat(21, 200))
+    let items = [rat(1, 2), rat(-3, 4)]
+    let has = rat(-6, 8) in items
+"#;
+
+#[test]
+fn test_differential_rational_arithmetic_agrees_across_backends() {
+    assert_three_way_equivalence("rational", RAT_PROGRAM, 1);
+
+    let (out, _) = run_source(RAT_PROGRAM, 1, false).expect("eval");
+    let get = |k: &str| {
+        out.iter()
+            .find(|(name, _)| name == k)
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_else(|| panic!("missing {k}"))
+    };
+    assert_eq!(get("sum"), "5/6");
+    assert_eq!(get("diff"), "-1/6");
+    assert_eq!(get("prod"), "1/6");
+    assert_eq!(get("quot"), "3/2");
+    assert_eq!(get("neg"), "-1/2");
+    assert_eq!(get("norm_a"), "1/2");
+    assert_eq!(get("norm_b"), "-1/2");
+    assert_eq!(get("norm_c"), "0/1");
+    assert_eq!(get("big"), "85070591730234615847396907784232501249/1");
+    assert_eq!(get("lt"), "true");
+    assert_eq!(get("ge"), "false");
+    assert_eq!(get("eq"), "true");
+    assert_eq!(get("ne"), "false");
+    assert_eq!(get("lo"), "1/3");
+    assert_eq!(get("hi"), "1/2");
+    assert_eq!(get("mag"), "1/6");
+    assert_eq!(get("numer"), "5");
+    assert_eq!(get("denom"), "6");
+    assert_eq!(get("t"), "41979/20000");
+    assert_eq!(get("has"), "true");
+}
+
+/// Runs `src` in eval, vm and native and asserts every backend fails with `needle`.
+fn assert_all_backends_fail(name: &str, src: &str, needle: &str) {
+    let eval_err = run_source(src, 0, false).expect_err("eval must fail");
+    assert!(eval_err.to_string().contains(needle), "[{name}] eval: {eval_err}");
+    let vm_err = run_vm_source(src, 0).expect_err("vm must fail");
+    assert!(vm_err.to_string().contains(needle), "[{name}] vm: {vm_err}");
+
+    let bin_path = std::env::temp_dir().join(format!("bil_diff_{}_{}", name, std::process::id()));
+    build_native_source(src, &bin_path).expect("native AOT build");
+    let output = Command::new(&bin_path).output().expect("run native binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(!output.status.success(), "[{name}] native binary must fail");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(needle),
+        "[{name}] native: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn test_differential_rational_errors_are_identical_in_every_backend() {
+    // Repeated squaring: (3/2)^(2^k) leaves i128 after a handful of steps.
+    let mut squaring = String::from("let x0 = rat(3, 2)\n");
+    for k in 1..=9 {
+        squaring.push_str(&format!("let x{k} = x{} * x{}\n", k - 1, k - 1));
+    }
+    assert_all_backends_fail("rat_square", &squaring, "Rational multiplication overflow");
+
+    assert_all_backends_fail(
+        "rat_div0",
+        "let z = rat(1, 2) / rat(0, 1)\n",
+        "Rational division by zero",
+    );
+    assert_all_backends_fail("rat_den0", "let z = rat(1, 0)\n", "Rational division by zero");
+
+    // Addition overflow: 3 * (2^63-1)^2 exceeds i128::MAX.
+    let big = "rat(9223372036854775807, 1)";
+    let add = format!("let a = {big} * {big}\nlet b = a + a\nlet c = b + a\n");
+    assert_all_backends_fail("rat_add", &add, "Rational addition overflow");
+
+    // num()/den() must reject values outside i64.
+    let wide = format!("let w = {big} * rat(4, 1)\nlet n = num(w)\n");
+    assert_all_backends_fail("rat_num_range", &wide, "does not fit in Int");
+}

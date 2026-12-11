@@ -1,0 +1,53 @@
+// ============================================================================
+// Exact rational arithmetic with `Rat`
+// `Rat` is an exact fraction (i128 numerator/denominator, always in lowest terms with a
+// positive denominator). There are no floats and no rounding. Every operation is checked:
+// overflow and division by zero are deterministic runtime errors, like `Int` overflow.
+// `Int` and `Rat` never mix implicitly: write `rat(n, 1)` to lift an `Int`.
+// ============================================================================
+
+// Linear interpolation between two rationals; t is a fraction in [0, 1]
+fn lerp(a: Rat, b: Rat, t: Rat) -> Rat
+  requires t >= rat(0, 1) && t <= rat(1, 1)
+  ensures  (a <= b) => (result >= a && result <= b)
+= a + (b - a) * t
+
+// Apply a percentage rate (given as a fraction) to an amount, exactly
+fn apply_rate(amount: Rat, rate: Rat) -> Rat
+  requires amount >= rat(0, 1) && rate >= rat(0, 1)
+  ensures  result >= rat(0, 1)
+= amount * rate
+
+fn clamp01(x: Rat) -> Rat
+  requires true
+  ensures  result >= rat(0, 1) && result <= rat(1, 1)
+= max(rat(0, 1), min(x, rat(1, 1)))
+
+let half = rat(1, 2)
+let third = rat(1, 3)
+let sum = half + third
+let diff = third - half
+let prod = half * third
+let quot = half / third
+let neg = -half
+let tax = apply_rate(rat(1999, 100), rat(21, 200))
+let mid = lerp(rat(0, 1), rat(10, 1), rat(1, 4))
+let clamped = clamp01(rat(7, 4))
+let numer = num(sum)
+let denom = den(sum)
+
+// 1/3 + 1/6 is exactly 1/2 (impossible with binary floats)
+assert third + rat(1, 6) == half
+// Always normalized: equal values are structurally equal
+assert rat(2, 4) == half
+assert rat(1, -2) == rat(-1, 2)
+assert sum == rat(5, 6)
+assert quot == rat(3, 2)
+assert abs(diff) == rat(1, 6)
+assert numer == 5
+assert denom == 6
+assert half < third == false
+assert min(half, third) == third
+assert clamped == rat(1, 1)
+assert mid == rat(5, 2)
+assert tax == rat(41979, 20000)

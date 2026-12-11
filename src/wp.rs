@@ -237,6 +237,52 @@ fn wp_branch_body(body: &GclBody, post: &Expr, default_var: Option<&str>) -> Exp
     }
 }
 
+fn parse_smt_sexpr_real(sexpr: &crate::smt::SExpr) -> Option<crate::rational::Rat> {
+    use crate::rational::Rat as SmtRat;
+    use crate::smt::SExpr;
+    match sexpr {
+        SExpr::Atom(a) => SmtRat::parse_decimal(a),
+        SExpr::List(items) => match items.as_slice() {
+            [SExpr::Atom(op), x] if op == "-" => parse_smt_sexpr_real(x)?.neg(),
+            [SExpr::Atom(op), a, b] if op == "/" => {
+                let n = parse_smt_sexpr_real(a)?;
+                let d = parse_smt_sexpr_real(b)?;
+                n.div(&d)
+            }
+            _ => None,
+        },
+    }
+}
+
+fn parse_smt_real_to_rat(raw: &str) -> Option<crate::rat::Rat> {
+    use crate::rational::Rat as SmtRat;
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let smt_rat = if s.starts_with('(') {
+        let forms = crate::smt::parse_sexprs(s)?;
+        if forms.len() != 1 {
+            return None;
+        }
+        parse_smt_sexpr_real(&forms[0])?
+    } else if let Some(r) = SmtRat::parse_decimal(s) {
+        r
+    } else if let Some((num, den)) = s.split_once('/') {
+        let n = SmtRat::parse_decimal(num.trim())?;
+        let d = SmtRat::parse_decimal(den.trim())?;
+        n.div(&d)?
+    } else {
+        let rest = s.strip_prefix('-')?;
+        let r = parse_smt_real_to_rat(rest)?;
+        return r
+            .num
+            .checked_neg()
+            .and_then(|neg| crate::rat::Rat::new(neg, r.den).ok());
+    };
+    crate::rat::Rat::new(smt_rat.numer(), smt_rat.denom()).ok()
+}
+
 fn parse_smt_value_for_type(raw: &str, ty: &TypeExpr, program: &Program) -> Option<Value> {
     match ty {
         TypeExpr::Named(n) => match n.as_str() {
@@ -259,6 +305,7 @@ fn parse_smt_value_for_type(raw: &str, ty: &TypeExpr, program: &Program) -> Opti
                     raw.parse::<f64>().ok().map(Value::Float)
                 }
             }
+            "Rat" => parse_smt_real_to_rat(raw).map(Value::Rat),
             other => {
                 let idx = raw.parse::<usize>().ok()?;
                 for item in &program.items {
@@ -328,6 +375,7 @@ fn type_to_type_expr(ty: &Type) -> Option<TypeExpr> {
     match ty {
         Type::Int => Some(TypeExpr::Named("Int".into())),
         Type::Float => Some(TypeExpr::Named("Float".into())),
+        Type::Rat => Some(TypeExpr::Named("Rat".into())),
         Type::Bool => Some(TypeExpr::Named("Bool".into())),
         Type::Str => Some(TypeExpr::Named("String".into())),
         Type::Unit => Some(TypeExpr::Named("Unit".into())),
@@ -446,7 +494,8 @@ fn qualify_verified_recursive_fn(
         let mut seen_ufs = BTreeSet::new();
         let mut refutations = Vec::with_capacity(det_vcs.len());
         for vc in &det_vcs {
-            let Some((smt_expr, ufs)) = vc_to_smt_with_context(program, ontology, vc, &det_ctx)
+            let Some((smt_expr, ufs)) =
+                vc_to_smt_with_context(program, ontology, &f.params, vc, &det_ctx)
             else {
                 return false;
             };
@@ -500,7 +549,7 @@ fn qualify_verified_recursive_fn(
         left: Box::new(sample_call.clone()),
         right: Box::new(sample_call),
     };
-    vc_to_smt_with_context(program, ontology, &probe_vc, &test_ctx).is_some()
+    vc_to_smt_with_context(program, ontology, &f.params, &probe_vc, &test_ctx).is_some()
 }
 
 fn format_vc_desc(vc: &Expr) -> String {
@@ -667,7 +716,7 @@ fn build_vc_obligations_batch(
 
     let encoded_opt: Option<Vec<(String, Vec<UfDecl>)>> = specs
         .iter()
-        .map(|(_, _, vc)| vc_to_smt_with_context(program, ontology, vc, unfold_ctx))
+        .map(|(_, _, vc)| vc_to_smt_with_context(program, ontology, &union_params, vc, unfold_ctx))
         .collect();
 
     let (header_opt, refutations_opt) = match encoded_opt {
@@ -1591,6 +1640,10 @@ fn sample_domain_for_type(
                 set.into_iter().map(Value::Int).collect()
             }
             "Float" | "Double" => vec![Value::Float(-1.0), Value::Float(0.0), Value::Float(1.0)],
+            "Rat" => {
+                let r = |n, d| Value::Rat(crate::rat::Rat::new(n, d).expect("nonzero denominator"));
+                vec![r(-1, 1), r(0, 1), r(1, 2), r(1, 1)]
+            }
             "Bool" | "Boolean" => vec![Value::Bool(false), Value::Bool(true)],
             "String" | "Str" => vec![Value::Str(String::new()), Value::Str("id-1".into())],
             other => {
@@ -1747,5 +1800,72 @@ mod sample_plan_tests {
         let (plan, space) = plan_samples(&[1 << 20; 8], 10);
         assert_eq!(space, usize::MAX);
         assert_eq!(plan.len(), 10);
+    }
+
+    #[test]
+    fn parse_smt_value_for_rat_handles_all_real_forms() {
+        let prog = Program {
+            items: Vec::new(),
+            expr_spans: Vec::new(),
+        };
+        let rat_ty = TypeExpr::Named("Rat".into());
+        let mk = |n, d| Some(Value::Rat(crate::rat::Rat::new(n, d).unwrap()));
+        assert_eq!(parse_smt_value_for_type("1/2", &rat_ty, &prog), mk(1, 2));
+        assert_eq!(parse_smt_value_for_type("(/ 1 2)", &rat_ty, &prog), mk(1, 2));
+        assert_eq!(parse_smt_value_for_type("(/ 1.0 2.0)", &rat_ty, &prog), mk(1, 2));
+        assert_eq!(parse_smt_value_for_type("1.0/2.0", &rat_ty, &prog), mk(1, 2));
+        assert_eq!(parse_smt_value_for_type("-3/4", &rat_ty, &prog), mk(-3, 4));
+        assert_eq!(parse_smt_value_for_type("-3.0/2.0", &rat_ty, &prog), mk(-3, 2));
+        assert_eq!(parse_smt_value_for_type("(- (/ 3 2))", &rat_ty, &prog), mk(-3, 2));
+        assert_eq!(parse_smt_value_for_type("(- (/ 3.0 2.0))", &rat_ty, &prog), mk(-3, 2));
+        assert_eq!(parse_smt_value_for_type("(- 5)", &rat_ty, &prog), mk(-5, 1));
+        assert_eq!(parse_smt_value_for_type("(- 1.5)", &rat_ty, &prog), mk(-3, 2));
+        assert_eq!(parse_smt_value_for_type("0.5", &rat_ty, &prog), mk(1, 2));
+        assert_eq!(parse_smt_value_for_type("-0.25", &rat_ty, &prog), mk(-1, 4));
+        assert_eq!(parse_smt_value_for_type("1.0", &rat_ty, &prog), mk(1, 1));
+        assert_eq!(parse_smt_value_for_type("7", &rat_ty, &prog), mk(7, 1));
+        assert_eq!(parse_smt_value_for_type("-7", &rat_ty, &prog), mk(-7, 1));
+        assert_eq!(parse_smt_value_for_type("1/0", &rat_ty, &prog), None);
+        assert_eq!(parse_smt_value_for_type("(/ 1 0)", &rat_ty, &prog), None);
+        assert_eq!(parse_smt_value_for_type("1.", &rat_ty, &prog), None);
+        assert_eq!(parse_smt_value_for_type("", &rat_ty, &prog), None);
+    }
+
+    #[test]
+    fn do_od_state_inference_preserves_rat_initializer_sort() {
+        assert_eq!(type_to_type_expr(&Type::Rat), Some(TypeExpr::Named("Rat".into())));
+        let src = r#"
+            fn halve_steps(n: Int) -> Rat
+              requires n >= 0
+              ensures  result > rat(0, 1)
+            =
+              do i = n, r = rat(1, 1)
+                invariant i >= 0 && r > rat(0, 1)
+                variant   i
+              :
+                i > 0 -> i := i - 1, r := r / rat(2, 1)
+              od
+              then r
+        "#;
+        let prog = crate::parse_source(src).expect("parse");
+        let ont = OntologyRegistry::build(&prog).expect("ont");
+        let obs = verify_program_with_prover(&prog, &ont, Prover::BilSmt);
+        assert!(!obs.is_empty());
+        for ob in &obs {
+            assert!(
+                matches!(ob.status, Status::Proved { .. }),
+                "expected PROVED for {}: {} (script:\n{})",
+                ob.kind,
+                ob.status,
+                ob.smt2_script.as_deref().unwrap_or("<none>")
+            );
+        }
+        let pres = obs
+            .iter()
+            .find(|o| matches!(o.kind, ObligationKind::DoOdPreservation(0)))
+            .expect("preservation obligation");
+        let script = pres.smt2_script.as_deref().expect("smt2");
+        assert!(script.contains("(declare-const r Real)"), "{script}");
+        assert!(script.contains("(/ r (/ (to_real 2) (to_real 1)))"), "{script}");
     }
 }
