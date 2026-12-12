@@ -242,10 +242,7 @@ impl HirProgram {
                         .as_ref()
                         .map(|r| lower_expr(r, tenv, &mut local));
                     local.insert("result".into(), ret_ty.clone());
-                    let ensures = sp
-                        .ensures
-                        .as_ref()
-                        .map(|e| lower_expr(e, tenv, &mut local));
+                    let ensures = sp.ensures.as_ref().map(|e| lower_expr(e, tenv, &mut local));
                     specs.push(HirSpec {
                         name: sp.name.clone(),
                         params,
@@ -291,16 +288,10 @@ impl HirProgram {
                     let ret_ty = tenv
                         .resolve_type_expr(&f.ret_ty, f.span)
                         .unwrap_or(Type::Unit);
-                    let requires = f
-                        .requires
-                        .as_ref()
-                        .map(|r| lower_expr(r, tenv, &mut local));
+                    let requires = f.requires.as_ref().map(|r| lower_expr(r, tenv, &mut local));
                     let body = lower_expr(&f.body, tenv, &mut local);
                     local.insert("result".into(), ret_ty.clone());
-                    let ensures = f
-                        .ensures
-                        .as_ref()
-                        .map(|e| lower_expr(e, tenv, &mut local));
+                    let ensures = f.ensures.as_ref().map(|e| lower_expr(e, tenv, &mut local));
                     functions.push(HirFn {
                         name: f.name.clone(),
                         params,

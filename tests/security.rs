@@ -67,8 +67,8 @@ fn test_sec_2_exclusive_temp_file_creation_in_aot_compilation() {
         .map(|i| {
             let s = src.to_string();
             std::thread::spawn(move || {
-                let out_bin = std::env::temp_dir()
-                    .join(format!("bil_sec2_bin_{}_{}", std::process::id(), i));
+                let out_bin =
+                    std::env::temp_dir().join(format!("bil_sec2_bin_{}_{}", std::process::id(), i));
                 let res = build_native_source(&s, &out_bin);
                 let _ = fs::remove_file(&out_bin);
                 res.expect("concurrent AOT build should succeed without temp file race");
@@ -163,8 +163,7 @@ let boom: Int = inf(0)
 
 #[test]
 fn test_sec_5_solver_binary_env_override_resolution() {
-    let dummy_bin =
-        std::env::temp_dir().join(format!("bil_dummy_solver_{}", std::process::id()));
+    let dummy_bin = std::env::temp_dir().join(format!("bil_dummy_solver_{}", std::process::id()));
     fs::write(&dummy_bin, "").expect("create dummy solver file");
 
     std::env::set_var("BIL_CUSTOMSOLVER_PATH", &dummy_bin);

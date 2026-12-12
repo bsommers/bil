@@ -135,4 +135,3 @@ pub fn match_pattern_bindings(pat: &Pattern, val: &Value) -> Option<Vec<(String,
         _ => None,
     }
 }
-

@@ -395,7 +395,10 @@ fn render_fol_sexpr(
                                                     )
                                                 })
                                                 .unwrap_or_else(|| "true".into());
-                                            return format!("{} {} in {} : {}", head, var, cname, cons);
+                                            return format!(
+                                                "{} {} in {} : {}",
+                                                head, var, cname, cons
+                                            );
                                         }
                                     }
                                 } else if ant.first().and_then(|x| x.as_atom()) == Some("and") {
@@ -650,4 +653,3 @@ fn eval_pair_contradiction(op1: BinOp, v1: f64, op2: BinOp, v2: f64) -> bool {
         _ => false,
     }
 }
-

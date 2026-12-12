@@ -125,9 +125,7 @@ impl TypeEnv {
             Type::Var(v) => v == id,
             Type::List(inner) => self.occurs(id, &inner),
             Type::Map(k, v) => self.occurs(id, &k) || self.occurs(id, &v),
-            Type::Fn(args, ret) => {
-                args.iter().any(|a| self.occurs(id, a)) || self.occurs(id, &ret)
-            }
+            Type::Fn(args, ret) => args.iter().any(|a| self.occurs(id, a)) || self.occurs(id, &ret),
             _ => false,
         }
     }
@@ -379,7 +377,7 @@ impl TypeEnv {
         match item {
             Item::Concept(_) | Item::TypeDecl(_) => Ok(()),
             Item::Axiom(ax) => {
-                let mut local = self. bindings.clone();
+                let mut local = self.bindings.clone();
                 let ty = self.infer_expr(&ax.formula, &mut local, ax.span)?;
                 self.unify(&ty, &Type::Bool, ax.span)?;
                 Ok(())
@@ -432,13 +430,16 @@ impl TypeEnv {
 
                 if let Some(spec_name) = &f.refines {
                     let (sp_params, sp_ret) =
-                        self.specs.get(spec_name).cloned().ok_or_else(|| TypeError {
-                            message: format!(
-                                "Function '{}' refines unknown spec '{}'",
-                                f.name, spec_name
-                            ),
-                            span: f.span,
-                        })?;
+                        self.specs
+                            .get(spec_name)
+                            .cloned()
+                            .ok_or_else(|| TypeError {
+                                message: format!(
+                                    "Function '{}' refines unknown spec '{}'",
+                                    f.name, spec_name
+                                ),
+                                span: f.span,
+                            })?;
                     if sp_params.len() != param_types.len() {
                         return Err(TypeError {
                             message: format!(
@@ -758,10 +759,7 @@ impl TypeEnv {
                     let var_t = self.infer_expr(var_e, &mut loop_local, span)?;
                     self.unify(&var_t, &Type::Int, span)?;
                 }
-                let first_var_ty = loop_local
-                    .get(&inits[0].0)
-                    .cloned()
-                    .unwrap_or(Type::Unit);
+                let first_var_ty = loop_local.get(&inits[0].0).cloned().unwrap_or(Type::Unit);
                 for br in branches {
                     let gt = self.infer_expr(&br.guard, &mut loop_local, span)?;
                     self.unify(&gt, &Type::Bool, span)?;
@@ -874,23 +872,30 @@ impl TypeEnv {
                 Ok(self.apply(&res_ty))
             }
             Expr::RecordInit { concept, fields } => {
-                let cinfo = self.ontology.concepts.get(concept).cloned().ok_or_else(|| {
-                    TypeError {
+                let cinfo = self
+                    .ontology
+                    .concepts
+                    .get(concept)
+                    .cloned()
+                    .ok_or_else(|| TypeError {
                         message: format!("Unknown OntoLogic concept '{}'", concept),
                         span,
-                    }
-                })?;
+                    })?;
 
                 let mut provided = BTreeSet::new();
                 for (fname, fexpr) in fields {
                     let expected_fty_expr =
-                        cinfo.all_fields.get(fname).cloned().ok_or_else(|| TypeError {
-                            message: format!(
-                                "Concept '{}' has no field '{}' (including inherited fields)",
-                                concept, fname
-                            ),
-                            span,
-                        })?;
+                        cinfo
+                            .all_fields
+                            .get(fname)
+                            .cloned()
+                            .ok_or_else(|| TypeError {
+                                message: format!(
+                                    "Concept '{}' has no field '{}' (including inherited fields)",
+                                    concept, fname
+                                ),
+                                span,
+                            })?;
                     let expected_fty = self.resolve_type_expr(&expected_fty_expr, span)?;
                     let actual_fty = self.infer_expr(fexpr, local, span)?;
                     self.unify(&actual_fty, &expected_fty, span)?;
@@ -930,15 +935,17 @@ impl TypeEnv {
                             })?;
                         for (fname, uexpr) in updates {
                             let fty_expr =
-                                cinfo.all_fields.get(fname).cloned().ok_or_else(|| {
-                                    TypeError {
+                                cinfo
+                                    .all_fields
+                                    .get(fname)
+                                    .cloned()
+                                    .ok_or_else(|| TypeError {
                                         message: format!(
                                             "Concept '{}' has no field '{}'",
                                             cname, fname
                                         ),
                                         span,
-                                    }
-                                })?;
+                                    })?;
                             let expected_fty = self.resolve_type_expr(&fty_expr, span)?;
                             let actual_fty = self.infer_expr(uexpr, local, span)?;
                             self.unify(&actual_fty, &expected_fty, span)?;
@@ -966,12 +973,18 @@ impl TypeEnv {
                                     span,
                                 }
                             })?;
-                        let fty_expr = cinfo.all_fields.get(field).cloned().ok_or_else(|| {
-                            TypeError {
-                                message: format!("Concept '{}' has no field '{}'", cname, field),
-                                span,
-                            }
-                        })?;
+                        let fty_expr =
+                            cinfo
+                                .all_fields
+                                .get(field)
+                                .cloned()
+                                .ok_or_else(|| TypeError {
+                                    message: format!(
+                                        "Concept '{}' has no field '{}'",
+                                        cname, field
+                                    ),
+                                    span,
+                                })?;
                         self.resolve_type_expr(&fty_expr, span)
                     }
                     other => Err(TypeError {

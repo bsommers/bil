@@ -539,7 +539,15 @@ impl Parser {
 
         self.expect(&Token::RBrace)?;
         self.node_spans.truncate(base);
-        for group in [state_sp, inv_sp, temp_sp, variant_sp, terminal_sp, trans_sp, dl_sp] {
+        for group in [
+            state_sp,
+            inv_sp,
+            temp_sp,
+            variant_sp,
+            terminal_sp,
+            trans_sp,
+            dl_sp,
+        ] {
             self.node_spans.extend(group);
         }
         Ok(SystemDecl {
@@ -1102,7 +1110,12 @@ impl Parser {
                     }
                     self.expect(&Token::RParen)?;
                     Ok(Pattern::Variant(name, bindings))
-                } else if name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                } else if name
+                    .chars()
+                    .next()
+                    .map(|c| c.is_uppercase())
+                    .unwrap_or(false)
+                {
                     Ok(Pattern::Variant(name, vec![]))
                 } else {
                     Ok(Pattern::Var(name))

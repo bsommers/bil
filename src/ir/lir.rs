@@ -264,7 +264,13 @@ impl fmt::Display for LirProgram {
                 .iter()
                 .map(|(n, t)| format!("{}: {}", n, t))
                 .collect();
-            writeln!(f, "  exec_fn {}({}) -> {}", func.name, ps.join(", "), func.ret_ty)?;
+            writeln!(
+                f,
+                "  exec_fn {}({}) -> {}",
+                func.name,
+                ps.join(", "),
+                func.ret_ty
+            )?;
         }
         for (gname, gty, _) in &self.globals {
             writeln!(f, "  global {}: {}", gname, gty)?;

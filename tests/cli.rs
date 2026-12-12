@@ -282,14 +282,22 @@ fn solve_and_bmc_exit_nonzero_when_no_verdict_is_produced() {
     let solve_nl = bil_no_external_solvers(&["solve", nl_path]);
     let solve_nl_text = stdout(&solve_nl);
     assert_eq!(solve_nl.status.code(), Some(1), "{}", solve_nl_text);
-    assert!(solve_nl_text.contains("no external solver found"), "{}", solve_nl_text);
+    assert!(
+        solve_nl_text.contains("no external solver found"),
+        "{}",
+        solve_nl_text
+    );
     assert!(!solve_nl_text.contains("vampire"), "{}", solve_nl_text);
 
     // 2. `bil solve --subsumes` on an out-of-fragment ontology with no external solver returns Unknown -> exit 1
     let sub_nl = bil_no_external_solvers(&["solve", nl_path, "--subsumes", "Cube", "Box"]);
     let sub_nl_text = stdout(&sub_nl);
     assert_eq!(sub_nl.status.code(), Some(1), "{}", sub_nl_text);
-    assert!(sub_nl_text.contains("Subsumption Unknown"), "{}", sub_nl_text);
+    assert!(
+        sub_nl_text.contains("Subsumption Unknown"),
+        "{}",
+        sub_nl_text
+    );
     assert!(!sub_nl_text.contains("vampire"), "{}", sub_nl_text);
 
     // 3. `bil solve` with an explicitly requested missing solver returns Skipped -> exit 1
@@ -585,7 +593,10 @@ fn verify_gcd_refinement_proves_loop_invariants_and_variants_end_to_end() {
         "[PROVED (by bil-smt)] fn `gcd` — do..od Variant Non-Negativity Branch #2",
         "[PROVED (by bil-smt)] fn `gcd` — do..od Variant Strict Decrease Branch #2",
     ] {
-        assert!(text_bil.contains(needle), "missing `{needle}` in:\n{text_bil}");
+        assert!(
+            text_bil.contains(needle),
+            "missing `{needle}` in:\n{text_bil}"
+        );
     }
 
     if bil::smt::find_solver_binary("z3").is_some() {
@@ -600,7 +611,10 @@ fn verify_gcd_refinement_proves_loop_invariants_and_variants_end_to_end() {
             "[PROVED (by z3)] fn `gcd` — do..od Variant Strict Decrease Branch #2",
             "fn `gcd` — do..od Exit Correctness",
         ] {
-            assert!(text_z3.contains(needle), "missing `{needle}` in:\n{text_z3}");
+            assert!(
+                text_z3.contains(needle),
+                "missing `{needle}` in:\n{text_z3}"
+            );
         }
     }
 
@@ -640,7 +654,12 @@ fn verify_gcd_refinement_proves_loop_invariants_and_variants_end_to_end() {
            then done\n",
     );
     let strict_auto = bil(&["verify", src.to_str().unwrap()]);
-    assert_eq!(strict_auto.status.code(), Some(0), "{}", stdout(&strict_auto));
+    assert_eq!(
+        strict_auto.status.code(),
+        Some(0),
+        "{}",
+        stdout(&strict_auto)
+    );
     let strict_bil = bil(&["verify", src.to_str().unwrap(), "--prover", "bil-smt"]);
     assert_eq!(strict_bil.status.code(), Some(0), "{}", stdout(&strict_bil));
 }

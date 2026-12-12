@@ -63,7 +63,10 @@ fn every_domain_model_verifies_model_checks_and_runs() {
         return;
     }
     let files = bil_files("examples/domains");
-    assert!(files.len() >= 14, "expected the domain models, found {files:?}");
+    assert!(
+        files.len() >= 14,
+        "expected the domain models, found {files:?}"
+    );
     // Each model runs in its own thread: the solver calls dominate and are independent.
     std::thread::scope(|scope| {
         for path in &files {
@@ -91,7 +94,10 @@ fn check_domain_model(p: &str) {
 #[test]
 fn every_domain_model_verifies_with_bil_smt_only() {
     let files = bil_files("examples/domains");
-    assert!(files.len() >= 14, "expected the domain models, found {files:?}");
+    assert!(
+        files.len() >= 14,
+        "expected the domain models, found {files:?}"
+    );
     std::thread::scope(|scope| {
         for path in &files {
             scope.spawn(move || check_domain_model_bil_smt_only(path.to_str().unwrap()));
@@ -230,7 +236,10 @@ fn every_seeded_bug_is_caught() {
         let out = bil(&[cmd, p.to_str().unwrap()]);
         let t = text(&out);
         assert_eq!(out.status.code(), Some(*code), "bil {cmd} {file}:\n{t}");
-        assert!(t.contains(needle), "bil {cmd} {file}: missing {needle:?}:\n{t}");
+        assert!(
+            t.contains(needle),
+            "bil {cmd} {file}: missing {needle:?}:\n{t}"
+        );
     }
 }
 

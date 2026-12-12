@@ -113,10 +113,17 @@ fn allowlist_entries_name_a_reason_and_a_real_example() {
 #[test]
 fn mutex_protocol_emits_one_verified_step_per_transition() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/mutex_protocol.bil");
-    let emitted = Command::new(BIL).arg("emit-verus").arg(&path).output().unwrap();
+    let emitted = Command::new(BIL)
+        .arg("emit-verus")
+        .arg(&path)
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&emitted.stdout);
     for i in 0..6 {
-        assert!(text.contains(&format!("pub fn step_{i}(&mut self)")), "missing step_{i}");
+        assert!(
+            text.contains(&format!("pub fn step_{i}(&mut self)")),
+            "missing step_{i}"
+        );
     }
     assert!(!text.contains("step_6"), "only six transitions");
     let Some(verus) = verus_bin() else {
@@ -124,13 +131,21 @@ fn mutex_protocol_emits_one_verified_step_per_transition() {
         return;
     };
     let n = emit_and_verify(&verus, &path).unwrap_or_else(|e| panic!("{e}"));
-    assert!(n >= 6, "expected the six steps among the verified items, got {n}");
+    assert!(
+        n >= 6,
+        "expected the six steps among the verified items, got {n}"
+    );
 }
 
 #[test]
 fn timed_system_emits_lowered_invariants_and_next_relation() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/domains/semiconductor_se_spe.bil");
-    let emitted = Command::new(BIL).arg("emit-verus").arg(&path).output().unwrap();
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/domains/semiconductor_se_spe.bil");
+    let emitted = Command::new(BIL)
+        .arg("emit-verus")
+        .arg(&path)
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&emitted.stdout);
     for needle in [
         "/* Deadline_CutOnDetect */",
@@ -161,11 +176,26 @@ const SEEDED_SAFETY: &[&str] = &[
 
 /// Seeded bugs outside the discrete safety refinement, each with the reason.
 const SEEDED_OUT_OF_SCOPE: &[(&str, &str)] = &[
-    ("infusion_alarm_always_cleared", "violates an LTL liveness property; step functions only prove safety"),
-    ("robotics_stop_always_clears", "violates an LTL liveness property; step functions only prove safety"),
-    ("cyber_noncompliant_grant", "model-check passes; the bug is in a runtime axiom, not the transition system"),
-    ("reactor_trip_shared_input", "model-check passes; the bug is in a runtime axiom, not the transition system"),
-    ("tls_early_finished", "model-check passes; the bug is in a runtime axiom, not the transition system"),
+    (
+        "infusion_alarm_always_cleared",
+        "violates an LTL liveness property; step functions only prove safety",
+    ),
+    (
+        "robotics_stop_always_clears",
+        "violates an LTL liveness property; step functions only prove safety",
+    ),
+    (
+        "cyber_noncompliant_grant",
+        "model-check passes; the bug is in a runtime axiom, not the transition system",
+    ),
+    (
+        "reactor_trip_shared_input",
+        "model-check passes; the bug is in a runtime axiom, not the transition system",
+    ),
+    (
+        "tls_early_finished",
+        "model-check passes; the bug is in a runtime axiom, not the transition system",
+    ),
 ];
 
 fn seeded_bug_files() -> Vec<PathBuf> {
@@ -188,9 +218,16 @@ fn every_seeded_bug_is_classified() {
     for n in &names {
         let in_scope = SEEDED_SAFETY.contains(&n.as_str());
         let out = SEEDED_OUT_OF_SCOPE.iter().any(|(o, _)| o == n);
-        assert!(in_scope ^ out, "{n} must be in exactly one of SEEDED_SAFETY / SEEDED_OUT_OF_SCOPE");
+        assert!(
+            in_scope ^ out,
+            "{n} must be in exactly one of SEEDED_SAFETY / SEEDED_OUT_OF_SCOPE"
+        );
     }
-    for n in SEEDED_SAFETY.iter().copied().chain(SEEDED_OUT_OF_SCOPE.iter().map(|(n, _)| *n)) {
+    for n in SEEDED_SAFETY
+        .iter()
+        .copied()
+        .chain(SEEDED_OUT_OF_SCOPE.iter().map(|(n, _)| *n))
+    {
         assert!(names.iter().any(|x| x == n), "unknown seeded bug {n}");
     }
     assert!(SEEDED_OUT_OF_SCOPE.iter().all(|(_, why)| !why.is_empty()));
@@ -208,11 +245,19 @@ fn verus_rejects_seeded_safety_bugs() {
     for name in SEEDED_SAFETY {
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("examples/domains/seeded_bugs/{name}.bil"));
-        let emitted = Command::new(BIL).arg("emit-verus").arg(&src).output().unwrap();
+        let emitted = Command::new(BIL)
+            .arg("emit-verus")
+            .arg(&src)
+            .output()
+            .unwrap();
         assert!(emitted.status.success(), "{name}: emit-verus failed");
         let rs = dir.join(format!("{name}.rs"));
         std::fs::write(&rs, &emitted.stdout).unwrap();
-        let out = Command::new(&verus).arg(&rs).arg("--crate-type=lib").output().unwrap();
+        let out = Command::new(&verus)
+            .arg(&rs)
+            .arg("--crate-type=lib")
+            .output()
+            .unwrap();
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -222,10 +267,17 @@ fn verus_rejects_seeded_safety_bugs() {
             missed.push(*name);
         }
     }
-    assert!(missed.is_empty(), "Verus did not reject seeded bug(s): {missed:?}");
+    assert!(
+        missed.is_empty(),
+        "Verus did not reject seeded bug(s): {missed:?}"
+    );
 }
 
-fn run_verus_on_source(verus: &Path, name: &str, bil_src: &str) -> Result<(u32, String), (String, String)> {
+fn run_verus_on_source(
+    verus: &Path,
+    name: &str,
+    bil_src: &str,
+) -> Result<(u32, String), (String, String)> {
     let emitted = bil::emit_verus_source(bil_src)
         .unwrap_or_else(|e| panic!("{name}: emit_verus_source failed: {e}"));
     let dir = std::env::temp_dir().join("bil_verus_emit_9_2");
@@ -295,9 +347,18 @@ system PairMover {
 }
 "#;
     let emitted = bil::emit_verus_source(src).expect("emit_verus_source");
-    assert!(!emitted.contains(".clone()"), "RecordWith must not emit .clone():\n{emitted}");
-    assert!(emitted.contains("..c"), "expected functional/non-cloning update with ..c:\n{emitted}");
-    assert!(emitted.contains("..p"), "expected non-cloning update with ..p:\n{emitted}");
+    assert!(
+        !emitted.contains(".clone()"),
+        "RecordWith must not emit .clone():\n{emitted}"
+    );
+    assert!(
+        emitted.contains("..c"),
+        "expected functional/non-cloning update with ..c:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("..p"),
+        "expected non-cloning update with ..p:\n{emitted}"
+    );
     let Some(verus) = verus_bin() else {
         eprintln!("verus: skipped (no Verus binary; set $VERUS)");
         return;
@@ -348,9 +409,18 @@ fn tag_code(s: String) -> Int
   }
 "#;
     let emitted = bil::emit_verus_source(src).expect("emit_verus_source");
-    assert!(emitted.contains("pub open spec fn spec_unwrap_or_zero"), "missing spec twin:\n{emitted}");
-    assert!(emitted.contains("pub open spec fn spec_int_classify"), "missing spec twin:\n{emitted}");
-    assert!(emitted.contains(".as_str() == \"ok\""), "expected string match:\n{emitted}");
+    assert!(
+        emitted.contains("pub open spec fn spec_unwrap_or_zero"),
+        "missing spec twin:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("pub open spec fn spec_int_classify"),
+        "missing spec twin:\n{emitted}"
+    );
+    assert!(
+        emitted.contains(".as_str() == \"ok\""),
+        "expected string match:\n{emitted}"
+    );
     let Some(verus) = verus_bin() else {
         eprintln!("verus: skipped (no Verus binary; set $VERUS)");
         return;
@@ -419,8 +489,14 @@ fn empty_list() -> List<Int> =
         list_rs.contains("(seq![1int, 2int]).contains(2int)"),
         "missing spec seq membership:\n{list_rs}"
     );
-    assert!(list_rs.contains("vec![a, b]"), "missing vec![a, b]:\n{list_rs}");
-    assert!(list_rs.contains("Vec::new()"), "missing Vec::new():\n{list_rs}");
+    assert!(
+        list_rs.contains("vec![a, b]"),
+        "missing vec![a, b]:\n{list_rs}"
+    );
+    assert!(
+        list_rs.contains("Vec::new()"),
+        "missing Vec::new():\n{list_rs}"
+    );
 
     let bad_src = r#"
 fn bad_range(x: Int) -> List<Int> =
@@ -440,8 +516,9 @@ fn bad_range(x: Int) -> List<Int> =
         eprintln!("verus: skipped (no Verus binary; set $VERUS)");
         return;
     };
-    let (n, _) = run_verus_on_source(&verus, "lists_ok", list_src)
-        .unwrap_or_else(|(rs, err)| panic!("Verus failed on list_src:\n{err}\n--- emitted ---\n{rs}"));
+    let (n, _) = run_verus_on_source(&verus, "lists_ok", list_src).unwrap_or_else(|(rs, err)| {
+        panic!("Verus failed on list_src:\n{err}\n--- emitted ---\n{rs}")
+    });
     assert!(n >= 2, "expected 2 verified list fns, got {n}");
 
     let err = run_verus_on_source(&verus, "unsupported_bad", bad_src)

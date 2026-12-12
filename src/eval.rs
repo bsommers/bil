@@ -635,11 +635,7 @@ impl Interpreter {
         }
     }
 
-    pub fn invoke_function(
-        &mut self,
-        func: &str,
-        args: Vec<Value>,
-    ) -> Result<Value, RuntimeError> {
+    pub fn invoke_function(&mut self, func: &str, args: Vec<Value>) -> Result<Value, RuntimeError> {
         if self.call_depth >= MAX_CALL_DEPTH {
             return Err(RuntimeError {
                 message: format!(
@@ -672,9 +668,13 @@ impl Interpreter {
             });
         }
 
-        let fdecl = self.functions.get(func).cloned().ok_or_else(|| RuntimeError {
-            message: format!("Undefined function '{}'", func),
-        })?;
+        let fdecl = self
+            .functions
+            .get(func)
+            .cloned()
+            .ok_or_else(|| RuntimeError {
+                message: format!("Undefined function '{}'", func),
+            })?;
 
         let mut fn_env = BTreeMap::new();
         for (param, arg_val) in fdecl.params.iter().zip(args.iter()) {
@@ -685,10 +685,7 @@ impl Interpreter {
         if let Some(req) = &fdecl.requires {
             if self.eval_expr(req, &fn_env)? != Value::Bool(true) {
                 return Err(RuntimeError {
-                    message: format!(
-                        "Precondition ('requires') violated calling '{}'",
-                        func
-                    ),
+                    message: format!("Precondition ('requires') violated calling '{}'", func),
                 });
             }
         }

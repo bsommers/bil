@@ -18,7 +18,9 @@
 //! callee's `requires` and the variant check hold), so a failed check can never be hidden by a
 //! false hypothesis.
 
-use crate::ast::{BinOp, Expr, FnDecl, GclBody, Item, Program, QuantifierKind, SpecDecl, TypeExpr, UnaryOp};
+use crate::ast::{
+    BinOp, Expr, FnDecl, GclBody, Item, Program, QuantifierKind, SpecDecl, TypeExpr, UnaryOp,
+};
 use crate::builtins::BuiltinFn;
 use crate::expr_utils::{format_expr_concise, free_vars, subst_expr};
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,13 +145,9 @@ pub fn unfold_user_calls_with_context(
 /// Returns `true` if `expr` contains a direct call to `name` anywhere in its syntax tree.
 pub fn expr_calls_fn(expr: &Expr, name: &str) -> bool {
     match expr {
-        Expr::Call { func, args } => {
-            func == name || args.iter().any(|a| expr_calls_fn(a, name))
-        }
+        Expr::Call { func, args } => func == name || args.iter().any(|a| expr_calls_fn(a, name)),
         Expr::Unary { expr: inner, .. } => expr_calls_fn(inner, name),
-        Expr::Binary { left, right, .. } => {
-            expr_calls_fn(left, name) || expr_calls_fn(right, name)
-        }
+        Expr::Binary { left, right, .. } => expr_calls_fn(left, name) || expr_calls_fn(right, name),
         Expr::Quantifier { domain, body, .. } => {
             expr_calls_fn(domain, name) || expr_calls_fn(body, name)
         }
@@ -184,8 +182,7 @@ pub fn expr_calls_fn(expr: &Expr, name: &str) -> bool {
                 || expr_calls_fn(then_expr, name)
         }
         Expr::Match { scrutinee, arms } => {
-            expr_calls_fn(scrutinee, name)
-                || arms.iter().any(|a| expr_calls_fn(&a.body, name))
+            expr_calls_fn(scrutinee, name) || arms.iter().any(|a| expr_calls_fn(&a.body, name))
         }
         Expr::RecordInit { fields, .. } => fields.iter().any(|(_, e)| expr_calls_fn(e, name)),
         Expr::RecordWith { base, updates } => {
@@ -193,9 +190,7 @@ pub fn expr_calls_fn(expr: &Expr, name: &str) -> bool {
         }
         Expr::FieldAccess { base, .. } => expr_calls_fn(base, name),
         Expr::List(items) => items.iter().any(|e| expr_calls_fn(e, name)),
-        Expr::LetIn { value, body, .. } => {
-            expr_calls_fn(value, name) || expr_calls_fn(body, name)
-        }
+        Expr::LetIn { value, body, .. } => expr_calls_fn(value, name) || expr_calls_fn(body, name),
         _ => false,
     }
 }
@@ -964,7 +959,10 @@ mod tests {
         };
         let out = crate::expr_utils::format_expr_concise(&unfold_user_calls(&p, &vc).unwrap().expr);
         assert!(!out.contains("dbl(") && !out.contains("quad("), "{out}");
-        assert!(out.contains("n >= 0"), "callee requires must be checked: {out}");
+        assert!(
+            out.contains("n >= 0"),
+            "callee requires must be checked: {out}"
+        );
     }
 
     #[test]

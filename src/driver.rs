@@ -57,7 +57,9 @@ pub fn prove_subsumption_source(
     prover: Prover,
 ) -> Result<SubsumptionResult, String> {
     let (program, ontology, _) = check_source(src)?;
-    Ok(smt::prove_subsumption(&program, &ontology, child, parent, prover))
+    Ok(smt::prove_subsumption(
+        &program, &ontology, child, parent, prover,
+    ))
 }
 
 pub fn parse_source_typed(src: &str) -> Result<Program, crate::error::BilError> {
@@ -104,19 +106,12 @@ pub fn verify_source(src: &str) -> Result<Vec<ProofObligation>, String> {
     Ok(wp::verify_program(&program, &ontology))
 }
 
-pub fn model_check_source(
-    src: &str,
-    max_states: usize,
-) -> Result<Vec<ModelCheckReport>, String> {
+pub fn model_check_source(src: &str, max_states: usize) -> Result<Vec<ModelCheckReport>, String> {
     let (program, ontology, _) = check_source(src)?;
     model_check::model_check_program(&program, &ontology, max_states)
 }
 
-pub fn run_source(
-    src: &str,
-    seed: u64,
-    trace: bool,
-) -> Result<RunOutput, String> {
+pub fn run_source(src: &str, seed: u64, trace: bool) -> Result<RunOutput, String> {
     run_source_typed(src, seed, trace).map_err(|e| e.to_string())
 }
 
@@ -171,8 +166,9 @@ impl CompilationSession {
 
     pub fn run(&self, seed: u64, trace: bool) -> Result<RunOutput, String> {
         let mut interp = Interpreter::new(self.ontology.clone(), seed, trace);
-        let outputs = interp.run_program(&self.program).map_err(|e| e.to_string())?;
+        let outputs = interp
+            .run_program(&self.program)
+            .map_err(|e| e.to_string())?;
         Ok((outputs, interp.trace_log))
     }
 }
-

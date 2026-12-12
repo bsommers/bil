@@ -46,14 +46,19 @@ fn assert_spans_align(label: &str, src: &str) {
         assert!(
             ok || generated,
             "{label}: {node:?} spanned at {}:{} which reads {text:?}",
-            span.line, span.col
+            span.line,
+            span.col
         );
     }
 }
 
 #[test]
 fn span_table_aligns_with_every_example() {
-    for dir in ["examples", "examples/domains", "examples/domains/seeded_bugs"] {
+    for dir in [
+        "examples",
+        "examples/domains",
+        "examples/domains/seeded_bugs",
+    ] {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|x| x == "bil") {

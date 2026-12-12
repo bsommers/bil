@@ -1,9 +1,9 @@
+use crate::ast::*;
 pub use crate::bil_smt::{instantiate_entity_quantifiers, run_bil_smt, OutOfFragment};
+use crate::ontology::OntologyRegistry;
 pub use crate::proof_check::{
     check_z3_proof, check_z3_proof_batch, verify_z3_unsat_script, ProofCheckError, ProofSummary,
 };
-use crate::ast::*;
-use crate::ontology::OntologyRegistry;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::env;
@@ -223,11 +223,7 @@ impl SolverBackend for MockSolver {
 /// + `clif2OntoLogic/verify/prover.py::run_z3`).
 pub fn run_smt_prover(prover: Prover, smt2_input: &str) -> ProverResult {
     match prover {
-        Prover::Z3 => run_single_binary(
-            "z3",
-            &["-in", "-T:5"],
-            smt2_input,
-        ),
+        Prover::Z3 => run_single_binary("z3", &["-in", "-T:5"], smt2_input),
         Prover::Cvc5 => run_single_binary(
             "cvc5",
             &["--lang=smt2", "--produce-models", "--tlimit=5000", "-"],
@@ -293,7 +289,10 @@ pub fn run_smt_incremental_batch_with_prover(
         script.push_str("(pop 1)\n");
     }
     let res = run_smt_prover(prover, &script);
-    if res.verdict == Verdict::Skipped || res.stdout.contains("(error") || res.stderr.contains("(error") {
+    if res.verdict == Verdict::Skipped
+        || res.stdout.contains("(error")
+        || res.stderr.contains("(error")
+    {
         return None;
     }
     let mut verdicts = Vec::new();
@@ -738,7 +737,10 @@ fn run_single_binary(bin_name: &str, args: &[&str], smt2_input: &str) -> ProverR
 /// Evaluates agreement between bounded counterexample search and unbounded SMT refutation
 /// (`clif2OntoLogic/verify/comparator.py::evaluate_agreement`).
 /// Note: For a Verification Condition (VC), `verified == true` corresponds to `!(VC)` being `Inconsistent` (`unsat`).
-pub fn evaluate_vc_agreement(bounded_verified: bool, smt_refutation_verdict: Verdict) -> AgreementOutcome {
+pub fn evaluate_vc_agreement(
+    bounded_verified: bool,
+    smt_refutation_verdict: Verdict,
+) -> AgreementOutcome {
     match smt_refutation_verdict {
         Verdict::Skipped => AgreementOutcome::Skipped,
         Verdict::Unknown => AgreementOutcome::Inconclusive,
@@ -911,7 +913,14 @@ pub fn emit_vc_smt2_header(
     include_axioms: bool,
     proved_lemmas: &[ProofDecl],
 ) -> Option<String> {
-    emit_vc_smt2_header_with_ufs(program, ontology, params, include_axioms, proved_lemmas, &[])
+    emit_vc_smt2_header_with_ufs(
+        program,
+        ontology,
+        params,
+        include_axioms,
+        proved_lemmas,
+        &[],
+    )
 }
 
 /// Like [`emit_vc_smt2_header`], also declaring uninterpreted SMT functions (`fn_<name>`) for
@@ -1036,8 +1045,16 @@ pub fn emit_vc_smt2(
         enclosing_fn: None,
         recursive_ufs: &empty,
     };
-    emit_vc_smt2_with_context(program, ontology, params, vc, include_axioms, proved_lemmas, &ctx)
-        .map(|(script, _)| script)
+    emit_vc_smt2_with_context(
+        program,
+        ontology,
+        params,
+        vc,
+        include_axioms,
+        proved_lemmas,
+        &ctx,
+    )
+    .map(|(script, _)| script)
 }
 
 /// Like [`emit_vc_smt2`], returning `(smt2_script, uses_recursive_uf)` using `ctx`.
@@ -1174,7 +1191,11 @@ pub fn expr_to_smt_with_ufs(
         }
         Expr::Float(v) => {
             let s = format!("{}", v);
-            let s = if s.contains('.') { s } else { format!("{}.0", s) };
+            let s = if s.contains('.') {
+                s
+            } else {
+                format!("{}.0", s)
+            };
             Some(s)
         }
         Expr::Bool(b) => Some(b.to_string()),
@@ -1308,7 +1329,12 @@ pub fn expr_to_smt_with_ufs(
         Expr::LetIn { name, value, body } => {
             let v = expr_to_smt_with_ufs(value, ontology, entity_var, uf_names)?;
             let b = expr_to_smt_with_ufs(body, ontology, entity_var, uf_names)?;
-            Some(format!("(let (({} {})) {})", sanitize_smt_ident(name), v, b))
+            Some(format!(
+                "(let (({} {})) {})",
+                sanitize_smt_ident(name),
+                v,
+                b
+            ))
         }
         _ => None,
     }
@@ -1348,4 +1374,3 @@ mod tests {
         }
     }
 }
-

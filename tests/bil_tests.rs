@@ -1,4 +1,7 @@
-use bil::{check_source, model_check_source, ontology::transpile_ontologic_sexpr, run_source, verify_source};
+use bil::{
+    check_source, model_check_source, ontology::transpile_ontologic_sexpr, run_source,
+    verify_source,
+};
 
 #[test]
 fn test_ontologic_dag_cycle_detection() {
@@ -209,7 +212,8 @@ fn test_clif2ontologic_smt_solver_consistency_and_subsumption() {
     use bil::smt::{Prover, SubsumptionResult, Verdict};
 
     let grid_src = std::fs::read_to_string("examples/smart_grid.bil").unwrap();
-    let (res, smt2) = bil::solve_ontology_source(&grid_src, Prover::Auto).expect("solve smart_grid");
+    let (res, smt2) =
+        bil::solve_ontology_source(&grid_src, Prover::Auto).expect("solve smart_grid");
     assert!(smt2.contains("(declare-sort Entity 0)"));
     assert!(smt2.contains("(declare-fun subClassOf (Entity Entity) Bool)"));
     if res.verdict != Verdict::Skipped {
@@ -217,17 +221,15 @@ fn test_clif2ontologic_smt_solver_consistency_and_subsumption() {
     }
 
     // Transitive subsumption: Pipeline <: Equipment <: MaterialEntity <: Continuant <: Entity
-    let sub_ok =
-        bil::prove_subsumption_source(&grid_src, "Pipeline", "Continuant", Prover::Auto)
-            .expect("prove subsumption");
+    let sub_ok = bil::prove_subsumption_source(&grid_src, "Pipeline", "Continuant", Prover::Auto)
+        .expect("prove subsumption");
     if !matches!(sub_ok, SubsumptionResult::Unknown { .. }) {
         assert!(matches!(sub_ok, SubsumptionResult::Subsumed { .. }));
     }
 
     // Non-subsumption: Pipeline is NOT subsumed by sibling concept Valve
-    let sub_no =
-        bil::prove_subsumption_source(&grid_src, "Pipeline", "Valve", Prover::Auto)
-            .expect("refute subsumption");
+    let sub_no = bil::prove_subsumption_source(&grid_src, "Pipeline", "Valve", Prover::Auto)
+        .expect("refute subsumption");
     if !matches!(sub_no, SubsumptionResult::Unknown { .. }) {
         assert!(matches!(sub_no, SubsumptionResult::NotSubsumed { .. }));
     }
@@ -268,7 +270,11 @@ fn test_verus_proof_lemma_and_smt_agreement() {
     // Verify LIR ghost erasure removes `proof` block
     let ir = bil::lower_ir_source(&gcd_src).expect("lower ir");
     assert_eq!(ir.hir.proofs.len(), 1);
-    assert!(ir.lir.functions.iter().all(|f| f.name != "gcd_variant_step"));
+    assert!(ir
+        .lir
+        .functions
+        .iter()
+        .all(|f| f.name != "gcd_variant_step"));
 }
 
 #[test]
@@ -360,7 +366,9 @@ fn test_native_aot_build_and_binary_execution() {
     let grid_bin = std::env::temp_dir().join("bil_test_grid_aot");
     let grid_rep = bil::build_native_source(&grid_src, &grid_bin).expect("compile smart_grid AOT");
     assert_eq!(grid_rep.erased_ghost_count, 8);
-    let grid_out = Command::new(&grid_bin).output().expect("execute smart_grid binary");
+    let grid_out = Command::new(&grid_bin)
+        .output()
+        .expect("execute smart_grid binary");
     let _ = std::fs::remove_file(&grid_bin);
     assert!(grid_out.status.success());
     let grid_stdout = String::from_utf8_lossy(&grid_out.stdout);
@@ -534,6 +542,3 @@ fn test_do_od_all_five_obligations_proved_with_recursive_fn_and_non_int_state() 
         }
     }
 }
-
-
-

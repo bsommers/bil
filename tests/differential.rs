@@ -30,11 +30,8 @@ fn assert_three_way_equivalence(name: &str, src: &str, seed: u64) {
     );
 
     // 3. Standalone Native ELF Binary (compiled via LIR -> Rust -> rustc)
-    let bin_path = std::env::temp_dir().join(format!(
-        "bil_diff_test_{}_{}",
-        name,
-        std::process::id()
-    ));
+    let bin_path =
+        std::env::temp_dir().join(format!("bil_diff_test_{}_{}", name, std::process::id()));
     let _rep = build_native_source(src, &bin_path)
         .unwrap_or_else(|e| panic!("[{}] native AOT build failed: {}", name, e));
     let output = Command::new(&bin_path)
@@ -233,10 +230,8 @@ fn test_v050_p0_3_and_p1_3_top_level_assert_and_concept_store_three_way_parity()
         run_vm_source(failing_assert_src, 42).is_err(),
         "vm must reject failing top-level assert"
     );
-    let bin_path = std::env::temp_dir().join(format!(
-        "bil_diff_fail_assert_{}",
-        std::process::id()
-    ));
+    let bin_path =
+        std::env::temp_dir().join(format!("bil_diff_fail_assert_{}", std::process::id()));
     build_native_source(failing_assert_src, &bin_path).expect("build failing_assert_src");
     let out = Command::new(&bin_path)
         .output()
@@ -302,7 +297,6 @@ fn test_v050_p1_1_p1_2_p2_1_expr_utils_incremental_vc_and_cli_bmc() {
     ]);
     assert_eq!(exit_code_json, 1);
 }
-
 
 #[test]
 fn test_differential_floats_logic_ranges_strings_and_pipelines() {

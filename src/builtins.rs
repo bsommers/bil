@@ -62,9 +62,7 @@ impl BuiltinFn {
     /// that can be pre-populated directly into `TypeEnv::bindings`.
     pub fn monomorphic_signature(&self) -> Option<(Vec<Type>, Type)> {
         match self {
-            BuiltinFn::Min | BuiltinFn::Max => {
-                Some((vec![Type::Int, Type::Int], Type::Int))
-            }
+            BuiltinFn::Min | BuiltinFn::Max => Some((vec![Type::Int, Type::Int], Type::Int)),
             BuiltinFn::Abs => Some((vec![Type::Int], Type::Int)),
             BuiltinFn::Sum => Some((vec![Type::List(Box::new(Type::Int))], Type::Int)),
             // `count` (`List<T> -> Int`) and `is_a` (`(C, String) -> Bool`) are polymorphic
