@@ -20,10 +20,10 @@ pub fn print_usage() {
     eprintln!();
     eprintln!("USAGE:");
     eprintln!("  bil check <file.bil>                   Run OntoLogic DAG linter & Hindley-Milner typechecker");
-    eprintln!("  bil solve <file.bil> [--prover z3|cvc5|vampire|bil-smt|auto] [--subsumes Child Parent] [--emit-smt2]");
-    eprintln!("  bil verify <file.bil> [--prover z3|cvc5|vampire|bil-smt|auto] [--format json] [--allow-bounded]  Generate & prove Dijkstra WP, Refinement & Proof obligations");
+    eprintln!("  bil solve <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--subsumes Child Parent] [--emit-smt2]");
+    eprintln!("  bil verify <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--format json] [--allow-bounded]  Generate & prove Dijkstra WP, Refinement & Proof obligations");
     eprintln!("                                         (exits 1 if any obligation is only bounded-checked, unless --allow-bounded)");
-    eprintln!("  bil model-check <file.bil> [--max-states N] [--bmc K] [--prover z3|cvc5|vampire|bil-smt|auto] [--format json] Exhaustively or symbolically verify system models");
+    eprintln!("  bil model-check <file.bil> [--max-states N] [--bmc K] [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--format json] Exhaustively or symbolically verify system models");
     eprintln!("  bil run <file.bil> [--seed N] [--trace] Execute program, axioms, GCL & functional pipelines");
     eprintln!("  bil vm <file.bil> [--seed N] [--dump-bytecode] Execute Ghost-Erased LIR on the Register/Stack Bytecode VM");
     eprintln!("  bil build <file.bil> [-o <out_bin>]    Compile Ghost-Erased LIR to a standalone native ELF binary");
@@ -84,10 +84,10 @@ fn unknown_flag(cmd: &str, flag: &str) -> i32 {
 
 fn parse_prover(value: &str) -> Result<Prover, i32> {
     match value.to_ascii_lowercase().as_str() {
-        "z3" | "cvc5" | "vampire" | "bil-smt" | "auto" => Ok(Prover::parse(value)),
+        "z3" | "cvc5" | "vampire" | "bilz" | "bil-smt" | "auto" => Ok(Prover::parse(value)),
         _ => {
             eprintln!(
-                "error: invalid value `{}` for `--prover` (expected z3, cvc5, vampire, bil-smt or auto)",
+                "error: invalid value `{}` for `--prover` (expected z3, cvc5, vampire, bilz, bil-smt or auto)",
                 value
             );
             Err(1)
@@ -248,7 +248,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         "solve" => {
             if args.len() < 3 {
-                eprintln!("Usage: bil solve <file.bil> [--prover z3|cvc5|vampire|bil-smt|auto] [--subsumes Child Parent] [--emit-smt2]");
+                eprintln!("Usage: bil solve <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--subsumes Child Parent] [--emit-smt2]");
                 return 1;
             }
             let path = &args[2];

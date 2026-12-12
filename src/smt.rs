@@ -1,4 +1,5 @@
 pub use crate::bil_smt::{instantiate_entity_quantifiers, run_bil_smt, OutOfFragment};
+pub use crate::bilz_backend::{run_bilz, BilzSolver};
 pub use crate::proof_check::{
     check_z3_proof, check_z3_proof_batch, verify_z3_unsat_script, ProofCheckError, ProofSummary,
 };
@@ -68,6 +69,7 @@ pub enum Prover {
     Z3,
     Cvc5,
     Vampire,
+    Bilz,
     BilSmt,
     Auto,
 }
@@ -78,6 +80,7 @@ impl Prover {
             "z3" => Prover::Z3,
             "cvc5" => Prover::Cvc5,
             "vampire" => Prover::Vampire,
+            "bilz" => Prover::Bilz,
             "bil-smt" => Prover::BilSmt,
             _ => Prover::Auto,
         }
@@ -88,8 +91,9 @@ impl Prover {
             Prover::Z3 => "z3",
             Prover::Cvc5 => "cvc5",
             Prover::Vampire => "vampire",
+            Prover::Bilz => "bilz",
             Prover::BilSmt => "bil-smt",
-            Prover::Auto => "auto(z3->cvc5->vampire->bil-smt)",
+            Prover::Auto => "auto(bilz->z3->cvc5->vampire->bil-smt)",
         }
     }
 }
@@ -174,6 +178,7 @@ impl SolverBackend for ProcessSolver {
             Prover::Z3 => "z3",
             Prover::Cvc5 => "cvc5",
             Prover::Vampire => "vampire",
+            Prover::Bilz => "bilz",
             Prover::BilSmt => "bil-smt",
             Prover::Auto => "auto",
         }
@@ -238,8 +243,13 @@ pub fn run_smt_prover(prover: Prover, smt2_input: &str) -> ProverResult {
             &["--input_syntax", "smtlib2", "--mode", "smtcomp", "-t", "5"],
             smt2_input,
         ),
+        Prover::Bilz => run_bilz(smt2_input),
         Prover::BilSmt => run_bil_smt(smt2_input),
         Prover::Auto => {
+            let bilz_res = run_smt_prover(Prover::Bilz, smt2_input);
+            if bilz_res.verdict != Verdict::Unknown && bilz_res.verdict != Verdict::Skipped {
+                return bilz_res;
+            }
             let z3_res = run_smt_prover(Prover::Z3, smt2_input);
             if z3_res.verdict != Verdict::Skipped {
                 return z3_res;
@@ -254,7 +264,10 @@ pub fn run_smt_prover(prover: Prover, smt2_input: &str) -> ProverResult {
             }
             let mut bil_res = run_smt_prover(Prover::BilSmt, smt2_input);
             if bil_res.verdict == Verdict::Unknown {
-                bil_res.detail = format!("{} (no external solver found)", bil_res.detail);
+                bil_res.detail = format!(
+                    "{}; {} (no external solver found)",
+                    bilz_res.detail, bil_res.detail
+                );
             }
             bil_res
         }
@@ -292,7 +305,33 @@ pub fn run_smt_incremental_batch_with_prover(
         script.push_str("(check-sat)\n");
         script.push_str("(pop 1)\n");
     }
-    let res = run_smt_prover(prover, &script);
+    let res = if prover == Prover::Auto {
+        let bilz_res = run_smt_prover(Prover::Bilz, &script);
+        let bilz_ok = !bilz_res.stdout.contains("(error")
+            && !bilz_res.stderr.contains("(error")
+            && {
+                let mut count = 0usize;
+                let mut any_unknown = false;
+                for line in bilz_res.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    match line {
+                        "unsat" | "sat" => count += 1,
+                        "unknown" => {
+                            any_unknown = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                !any_unknown && count == refutation_assertions.len()
+            };
+        if bilz_ok {
+            bilz_res
+        } else {
+            return None;
+        }
+    } else {
+        run_smt_prover(prover, &script)
+    };
     if res.verdict == Verdict::Skipped || res.stdout.contains("(error") || res.stderr.contains("(error") {
         return None;
     }

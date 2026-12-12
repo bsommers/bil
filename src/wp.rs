@@ -522,12 +522,15 @@ fn qualify_verified_recursive_fn(
                 return false;
             }
         } else {
-            let Some((_, verdicts)) =
-                run_smt_incremental_batch_with_prover(p, &header, &refutations)
-            else {
-                return false;
+            let all_proved = match run_smt_incremental_batch_with_prover(p, &header, &refutations)
+            {
+                Some((_, verdicts)) => verdicts.iter().all(|&v| v == Verdict::Inconsistent),
+                None => refutations.iter().all(|r| {
+                    let script = format!("{}(assert {})\n(check-sat)\n", header, r);
+                    run_smt_prover(p, &script).verdict == Verdict::Inconsistent
+                }),
             };
-            if !verdicts.iter().all(|&v| v == Verdict::Inconsistent) {
+            if !all_proved {
                 return false;
             }
         }

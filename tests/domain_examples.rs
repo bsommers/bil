@@ -110,18 +110,18 @@ fn check_domain_model_bil_smt_only(p: &str) {
         );
         if cmd == "solve" {
             assert!(
-                t.contains("via bil-smt"),
-                "{p}: expected solve via bil-smt:\n{t}"
+                t.contains("via bilz") || t.contains("via bil-smt"),
+                "{p}: expected solve via bilz or bil-smt:\n{t}"
             );
         }
         if cmd == "verify" {
             assert!(
-                t.contains("[PROVED (by bil-smt)]"),
-                "{p}: expected PROVED (by bil-smt):\n{t}"
+                t.contains("[PROVED (by bilz)]"),
+                "{p}: expected PROVED (by bilz):\n{t}"
             );
             assert!(
                 !t.contains("BOUNDED") && !t.contains("REFUTED"),
-                "{p}: every obligation should be proved by bil-smt:\n{t}"
+                "{p}: every obligation should be proved by bilz:\n{t}"
             );
         }
     }
@@ -134,11 +134,11 @@ fn check_domain_model_bil_smt_only(p: &str) {
         assert_eq!(
             out.status.code(),
             Some(0),
-            "bil model-check --bmc 3 {p} (auto -> bil-smt fallback) failed:\n{t}"
+            "bil model-check --bmc 3 {p} (auto -> bilz) failed:\n{t}"
         );
         assert!(
-            t.contains("[BMC PROVED SAFE (k=3)] Prover `bil-smt`"),
-            "{p}: expected BMC PROVED SAFE from bil-smt:\n{t}"
+            t.contains("[BMC PROVED SAFE (k=3)] Prover `bilz`"),
+            "{p}: expected BMC PROVED SAFE from bilz:\n{t}"
         );
     }
 }
@@ -259,12 +259,12 @@ fn every_seeded_bug_is_caught_with_bil_smt_only() {
         );
         if *file == "reactor_trip_shared_input.bil" {
             assert!(
-                t.contains("[PROVED (by bil-smt)] fn `vote_2oo3`"),
-                "expected vote_2oo3 proved by bil-smt:\n{t}"
+                t.contains("[PROVED (by bilz)] fn `vote_2oo3`"),
+                "expected vote_2oo3 proved by bilz:\n{t}"
             );
             assert!(
-                t.contains("[SMT bil-smt: consistent (SAT)"),
-                "expected bil-smt SAT refutation on high_temp_trip:\n{t}"
+                t.contains("[SMT bilz: consistent (SAT)"),
+                "expected bilz SAT refutation on high_temp_trip:\n{t}"
             );
             assert!(
                 t.contains("Counterexample: {")

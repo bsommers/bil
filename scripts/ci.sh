@@ -44,6 +44,9 @@ fi
 step "clippy"
 cargo clippy --all-targets -- -D warnings
 
+step "bilz vs z3 differential gate"
+cargo test --test bilz_differential -- --nocapture
+
 step "tests under coverage (floor ${COVERAGE_FLOOR}% lines)"
 # A dedicated target dir keeps profiles from other (e.g. nightly --branch) runs out of the totals.
 CARGO_LLVM_COV_TARGET_DIR=target/ci-cov \

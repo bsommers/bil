@@ -259,8 +259,8 @@ fn bil_no_external_solvers(args: &[&str]) -> Output {
 }
 
 #[test]
-fn prover_auto_falls_back_to_bil_smt_when_no_external_solver_is_installed() {
-    let dir = scratch_dir("auto-fallback-bil-smt");
+fn prover_auto_falls_back_to_bilz_and_bil_smt_when_no_external_solver_is_installed() {
+    let dir = scratch_dir("auto-fallback-bilz");
     let valid_src = write_source(
         &dir,
         "fn inc(x: Int) -> Int requires x >= 0 ensures result > x = x + 1\n",
@@ -268,10 +268,24 @@ fn prover_auto_falls_back_to_bil_smt_when_no_external_solver_is_installed() {
     let out = bil_no_external_solvers(&["verify", valid_src.to_str().unwrap()]);
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{}", text);
-    assert!(text.contains("[PROVED (by bil-smt)]"), "{}", text);
+    assert!(text.contains("[PROVED (by bilz)]"), "{}", text);
     assert!(!text.contains("vampire"), "{}", text);
 
-    // Out-of-fragment query (nonlinear x * x == 1369) returns Unknown from bil-smt,
+    let out_bil_smt = bil_no_external_solvers(&[
+        "verify",
+        valid_src.to_str().unwrap(),
+        "--prover",
+        "bil-smt",
+    ]);
+    let text_bil_smt = stdout(&out_bil_smt);
+    assert_eq!(out_bil_smt.status.code(), Some(0), "{}", text_bil_smt);
+    assert!(
+        text_bil_smt.contains("[PROVED (by bil-smt)]"),
+        "{}",
+        text_bil_smt
+    );
+
+    // Out-of-fragment query (nonlinear x * x == 1369) returns Unknown from bilz and bil-smt,
     // leaving only bounded evidence, which exits 1 unless --allow-bounded is passed.
     let nonlinear_src = write_source(&dir, SMT_ONLY_REFUTABLE);
     let out_nl = bil_no_external_solvers(&["verify", nonlinear_src.to_str().unwrap()]);
@@ -447,7 +461,9 @@ fn valid_flags_are_still_accepted() {
         &["model-check", sys, "--max-states", "1000", "--seed", "7"],
         &["model-check", sys, "--format", "json"],
         &["model-check", sys, "--format", "text"],
+        &["model-check", sys, "--bmc", "2", "--prover", "bilz"],
         &["model-check", sys, "--bmc", "2", "--prover", "bil-smt"],
+        &["verify", ex, "--prover", "bilz", "--allow-bounded"],
         &["verify", ex, "--prover", "bil-smt", "--allow-bounded"],
         &["solve", ex, "--prover", "bil-smt"],
         &["run", ex, "--seed", "7", "--trace"],
@@ -634,8 +650,38 @@ fn verify_gcd_refinement_proves_loop_invariants_and_variants_end_to_end() {
         assert!(text_bil.contains(needle), "missing `{needle}` in:\n{text_bil}");
     }
 
+    let out_bilz = bil(&[
+        "verify",
+        "examples/gcd_refinement.bil",
+        "--prover",
+        "bilz",
+        "--allow-bounded",
+    ]);
+    let text_bilz = stdout(&out_bilz);
+    assert_eq!(out_bilz.status.code(), Some(0), "{text_bilz}");
+    for needle in [
+        "[PROVED (by bilz)] fn `gcd` — do..od Invariant Initialization",
+        "[PROVED (by bilz)] fn `gcd` — do..od Invariant Preservation Branch #1",
+        "[PROVED (by bilz)] fn `gcd` — do..od Invariant Preservation Branch #2",
+        "[PROVED (by bilz)] fn `gcd` — do..od Variant Non-Negativity Branch #1",
+        "[PROVED (by bilz)] fn `gcd` — do..od Variant Strict Decrease Branch #1",
+        "[PROVED (by bilz)] fn `gcd` — do..od Variant Non-Negativity Branch #2",
+        "[PROVED (by bilz)] fn `gcd` — do..od Variant Strict Decrease Branch #2",
+    ] {
+        assert!(
+            text_bilz.contains(needle),
+            "missing `{needle}` in:\n{text_bilz}"
+        );
+    }
+
     if bil::smt::find_solver_binary("z3").is_some() {
-        let out_z3 = bil(&["verify", "examples/gcd_refinement.bil", "--allow-bounded"]);
+        let out_z3 = bil(&[
+            "verify",
+            "examples/gcd_refinement.bil",
+            "--prover",
+            "z3",
+            "--allow-bounded",
+        ]);
         let text_z3 = stdout(&out_z3);
         assert_eq!(out_z3.status.code(), Some(0), "{text_z3}");
         for needle in [

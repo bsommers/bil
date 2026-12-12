@@ -27,7 +27,7 @@
 
 ## Which commands need an SMT solver
 
-`bil` includes an in-repo SMT decision procedure, `bil-smt` (`src/bil_smt.rs`), for its decidable fragment: quantifier-free linear integer arithmetic (`QF_LIA` with `div`/`mod`/`abs`) and linear real arithmetic (`QF_LRA`: sort `Real`, decimal literals, constant `/`, exact rational Fourier-Motzkin with strictness tracking), booleans, `ite`, `let`, string and entity equality, uninterpreted functions over `Entity`, and universal quantifiers `forall` over `Entity` (instantiated over the declared `Entity` constants). With `--prover auto` (the default), `bil` tries an installed external solver (`z3`, `cvc5`, `vampire`, looked up in `BIL_<NAME>_PATH`, `BIL_SOLVER_DIR`, `~/.local/bin`, then `PATH`) first and falls back to `bil-smt` when none is found, labelling proofs `PROVED (by bil-smt)`. When `z3` answers `unsat`, `bil` extracts `z3`'s `(get-proof)` refutation certificate and checks every deduction step and arithmetic theory lemma in `src/proof_check.rs` before accepting `PROVED`; an unverified or forged certificate downgrades to `unknown`. All 14 domain examples in `examples/domains/` verify, `solve`, and `model-check --bmc` with no external solver installed. Queries outside the `bil-smt` fragment (such as universal quantifiers over `Int` in `examples/recursive_contracts.bil` or `examples/security_policy.bil`, nonlinear integer or real multiplication, `to_int`/`is_int`, or an `Int` variable mixed into a `Real` expression) return `unknown` from `bil-smt` and need an external solver (or `--allow-bounded` on `verify`); `verify`, `solve`, and `model-check --bmc` all exit `1` when no verdict is produced. `check`, `run`, `vm`, `build`, `emit-verus` and explicit-state `model-check` do not use an SMT solver. Measured details: `docs/SOLVER-MEASUREMENT.md`.
+`bil` ships with the built-in zero-dependency `bilz` SMT solver (`--prover bilz`, used first under the default `--prover auto`) for quantifier-free linear integer arithmetic (`QF_LIA` with `div`/`mod`/`abs`), quantifier-free linear real arithmetic (`QF_LRA` and mixed `QF_LIRA` via `to_real`), booleans, `ite`, `let`, `distinct`, and ground uninterpreted functions over `Entity` and `Int`/`Real`/`Bool`. No external solver binary is required for in-fragment verification, symbolic BMC, or `Rat` linear obligations: `bil` runs `bilz` in-process and labels obligations `PROVED (by bilz)`. With `--prover auto` (the default), `bil` tries `bilz` first and falls back on `unknown` to installed `z3`, `cvc5`, `vampire` (looked up in `BIL_<NAME>_PATH`, `BIL_SOLVER_DIR`, `~/.local/bin`, then `PATH`), and finally the in-repo `bil-smt` backend (`src/bil_smt.rs`, which also handles finite `forall` over `Entity`). When `z3` answers `unsat`, `bil` extracts `z3`'s `(get-proof)` refutation certificate and checks every deduction step and arithmetic theory lemma in `src/proof_check.rs` before accepting `PROVED`; an unverified or forged certificate downgrades to `unknown`. All 14 domain examples in `examples/domains/` verify and `model-check --bmc` via `bilz` with no external solver installed. Queries outside `bilz` (such as universal quantifiers over `Int` in `examples/recursive_contracts.bil` or `examples/security_policy.bil`, nonlinear integer or real multiplication, `to_int`/`is_int`, or `Entity` quantifiers in `solve`) fall back to `z3`/`cvc5`/`vampire`/`bil-smt` under `--prover auto` (or return `unknown` under `--prover bilz`, requiring `--allow-bounded` on `verify`); `verify`, `solve`, and `model-check --bmc` all exit `1` when no verdict is produced. `check`, `run`, `vm`, `build`, `emit-verus` and explicit-state `model-check` do not use an SMT solver. Measured details: `docs/SOLVER-MEASUREMENT.md`.
 
 ---
 
@@ -35,9 +35,9 @@
 
 ```bash
 cargo run -- check <file.bil>                    # OntoLogic DAG + contradiction linter + HM typechecker
-cargo run -- solve <file.bil> [--subsumes C P]   # SMT-LIB2 ontology consistency & subsumption prover (z3/cvc5/vampire/bil-smt)
-cargo run -- verify <file.bil> [--allow-bounded] # Dijkstra WP, Refinement & Verus proof verifier (Bounded + SMT); exits 1 on bounded-only obligations unless --allow-bounded
-cargo run -- model-check <file.bil>              # Explicit-state + LTL temporal (`~>`, `eventually`) model checker
+cargo run -- solve <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--subsumes C P] [--emit-smt2]   # SMT-LIB2 ontology consistency & subsumption prover
+cargo run -- verify <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--allow-bounded] # Dijkstra WP, Refinement & Verus proof verifier (Bounded + SMT); exits 1 on bounded-only obligations unless --allow-bounded
+cargo run -- model-check <file.bil> [--bmc K] [--prover z3|cvc5|vampire|bilz|bil-smt|auto] # Explicit-state + LTL temporal (`~>`, `eventually`) / symbolic BMC model checker
 cargo run -- run <file.bil> [--seed N] [--trace] # Tree-walk interpreter with nondeterministic trace
 cargo run -- vm <file.bil> [--dump-bytecode]     # Execute Ghost-Erased LIR on the Register/Stack Bytecode VM
 cargo run -- build <file.bil> [-o <out_bin>]     # Compile Ghost-Erased LIR to a standalone native ELF binary
@@ -62,7 +62,7 @@ scripts/ci.sh --fuzz 300   # also fuzz lex/parse/check for 300 s each (nightly +
 git config core.hooksPath .githooks   # optional: run scripts/ci.sh automatically on git push
 ```
 
-Requires `cargo-llvm-cov`, `cargo-audit` and z3 (on `PATH` or in `~/.local/bin`). Verus is optional: with `verus` on `PATH` (or `$VERUS`) the gate also checks the emitted Verus code, and fails if its version differs from the one pinned in `scripts/VERUS_VERSION`; without it the step prints `verus: skipped`.
+Requires `cargo-llvm-cov` and `cargo-audit`; `z3` (on `PATH` or in `~/.local/bin`) is optional for `bil verify`/`model-check --bmc` on in-fragment queries (handled built-in by `bilz`) and required by `scripts/ci.sh` for the `bilz` vs `z3` differential gate and `z3` proof-checking tests. Verus is optional: with `verus` on `PATH` (or `$VERUS`) the gate also checks the emitted Verus code, and fails if its version differs from the one pinned in `scripts/VERUS_VERSION`; without it the step prints `verus: skipped`.
 
 ## Practical Application Examples (`examples/`)
 
@@ -71,7 +71,7 @@ Requires `cargo-llvm-cov`, `cargo-audit` and z3 (on `PATH` or in `~/.local/bin`)
 - [`examples/arbiter_controller.bil`](examples/arbiter_controller.bil) — **Hardware & Digital Controllers**: Dual-channel asynchronous bus arbiter with overlapping nondeterministic request guards and progress `variant`.
 - [`examples/gcd_refinement.bil`](examples/gcd_refinement.bil) — **Verified Algorithms & Refinement**: Dijkstra's GCL greatest-common-divisor proved to refine an abstract FOL specification (`refines gcd_spec`).
 - [`examples/security_policy.bil`](examples/security_policy.bil) — **Zero-Trust Cloud Policy Auditing**: FOL compliance axioms and nondeterministic failover selection (`choose`).
-- [`examples/rational.bil`](examples/rational.bil) — **Exact Rational Arithmetic**: `Rat` fractions, a rate/interpolation contract with `requires`/`ensures` over `Rat`, and asserts (`check` and `run` work; `verify` needs `z3` for the Real-sorted obligations).
+- [`examples/rational.bil`](examples/rational.bil) — **Exact Rational Arithmetic**: `Rat` fractions, a rate/interpolation contract with `requires`/`ensures` over `Rat`, and asserts (`clamp01` proves in-process via `bilz`; nonlinear `Rat * Rat` obligations like `lerp`/`apply_rate` fall back to `z3`).
 
 ## License
 

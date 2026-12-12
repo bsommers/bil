@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod bil_smt;
+pub mod bilz_backend;
 pub mod builtins;
 pub mod cli;
 pub mod codegen;
