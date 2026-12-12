@@ -37,6 +37,7 @@ Whenever `z3` returns `unsat` (`Verdict::Inconsistent`) for a refutation query o
 - **Structural & Propositional Rules**: `asserted` (rejecting `(asserted false)` unless `(assert false)` is in the input script), `hypothesis`, `lemma` (hypothesis discharge), `mp`/`mp~`, `unit-resolution`, `and-elim`, `not-or-elim`, `true-axiom`, `iff-true`, `iff-false`, `def-axiom` (propositional and `ite` branch tautologies), and quantifier rules (`quant-inst`, `quant-intro`, `elim-unused`).
 - **Equality & Congruence Rules**: `refl`, `symm`, `commutativity`, `trans`/`trans*`, and recursive `monotonicity`.
 - **Arithmetic Theory Lemmas (`(_ th-lemma arith ...)`)**: Verified by negating the lemma conclusion against its sub-proof premises, propagating tight single-variable constant bounds (`x >= c /\ x <= c => x = c`), injecting Euclidean `div`/`mod` range axioms, splitting negated equalities, and proving unsatisfiability via GCD-tightened Fourier-Motzkin elimination (`i128`).
+- **Runtime Evaluation Parity (`bil run`, `bil vm`, `bil build`)**: Logical connectives `&&`, `||`, and `=>` evaluate short-circuiting left-to-right across the AST interpreter, Bytecode VM (`BytecodeOp::ShortCircuit`), and Native AOT codegen; `sum(...)` and `|> sum` accumulate `Int` elements using checked `i64` addition and trap on overflow.
 - **Root Acceptance Gate**: The root step must conclude `false` with zero undischarged hypotheses; otherwise `Verdict::Inconsistent` is downgraded to `Verdict::Unknown`.
 
 ---
@@ -67,7 +68,7 @@ Given guarded branches $G_1 \rightarrow S_1 \;\talloblong\; \dots \;\talloblong\
 
 ### 3.2 Repetitive Construct (`do ... od`)
 Given loop state initializers $\vec{v} := \vec{e}_0$, invariant $I$, variant $V$, and guarded branches $G_i \rightarrow S_i$:
-- **Operational Semantics**: While $BB$ holds, an enabled branch is chosen via the seeded PRNG, the variant $V$ is checked for non-negativity ($V \ge 0$) and strict decrease ($V_{\text{next}} < V_{\text{prev}}$), and state variables $\vec{v}$ are updated simultaneously.
+- **Operational Semantics**: While $BB$ holds, an enabled branch is chosen via the seeded PRNG, the variant $V$ is checked for non-negativity ($V \ge 0$) and strict decrease ($V_{\text{next}} < V_{\text{prev}}$), and all RHS expressions in state updates $\vec{v} := \vec{e}$ are evaluated in the pre-state before updating $\vec{v}$ simultaneously across Eval, Bytecode VM, and Native AOT (in both `do ... od` and `GuardedSelect` actions).
 - **Five-Point Total Correctness Proof Obligations**:
   1. **Initialization**: $\text{Pre} \Rightarrow I[\vec{v} \mapsto \vec{e}_0]$
   2. **Preservation**: $\forall i.\; (I \wedge G_i) \Rightarrow \text{wp}(S_i, I)$

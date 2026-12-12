@@ -99,12 +99,19 @@ pub fn emit_native_rust_aot(lir: &LirProgram, hir: &HirProgram) -> String {
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
 
-    let _ = writeln!(out, "fn query_concept_instances(concept: &str) -> Option<BilVal> {{");
+    let _ = writeln!(
+        out,
+        "fn query_concept_instances(concept: &str) -> Option<BilVal> {{"
+    );
     let _ = writeln!(out, "    let is_known = matches!(concept,");
     if hir.concepts.is_empty() {
         let _ = writeln!(out, "        \"Entity\"");
     } else {
-        let names: Vec<String> = hir.concepts.iter().map(|c| format!("{:?}", c.name)).collect();
+        let names: Vec<String> = hir
+            .concepts
+            .iter()
+            .map(|c| format!("{:?}", c.name))
+            .collect();
         let _ = writeln!(out, "        {}", names.join(" | "));
     }
     let _ = writeln!(out, "    );");
@@ -226,7 +233,11 @@ pub fn emit_native_rust_aot(lir: &LirProgram, hir: &HirProgram) -> String {
         let _ = writeln!(out, "        {}", expr_code);
         let _ = writeln!(out, "    }};");
         let _ = writeln!(out, "    register_instance(&val_{});", gid);
-        let _ = writeln!(out, "    println!(\"{{}} = {{}}\", {:?}, val_{});", gname, gid);
+        let _ = writeln!(
+            out,
+            "    println!(\"{{}} = {{}}\", {:?}, val_{});",
+            gname, gid
+        );
         let _ = writeln!(
             out,
             "    globals.insert({:?}.to_string(), val_{});",
@@ -295,11 +306,36 @@ fn try_emit_direct_expr(expr: &LirExpr) -> Option<String> {
             let ls = try_emit_direct_expr(l)?;
             let rs = try_emit_direct_expr(r)?;
             let op_s = match op {
-                BinOp::Add => return Some(format!("({}).checked_add({}).expect(\"Integer addition overflow\")", ls, rs)),
-                BinOp::Sub => return Some(format!("({}).checked_sub({}).expect(\"Integer subtraction overflow\")", ls, rs)),
-                BinOp::Mul => return Some(format!("({}).checked_mul({}).expect(\"Integer multiplication overflow\")", ls, rs)),
-                BinOp::Div => return Some(format!("({}).checked_div_euclid({}).expect(\"Division by zero or overflow\")", ls, rs)),
-                BinOp::Mod => return Some(format!("({}).checked_rem_euclid({}).expect(\"Modulo by zero or overflow\")", ls, rs)),
+                BinOp::Add => {
+                    return Some(format!(
+                        "({}).checked_add({}).expect(\"Integer addition overflow\")",
+                        ls, rs
+                    ))
+                }
+                BinOp::Sub => {
+                    return Some(format!(
+                        "({}).checked_sub({}).expect(\"Integer subtraction overflow\")",
+                        ls, rs
+                    ))
+                }
+                BinOp::Mul => {
+                    return Some(format!(
+                        "({}).checked_mul({}).expect(\"Integer multiplication overflow\")",
+                        ls, rs
+                    ))
+                }
+                BinOp::Div => {
+                    return Some(format!(
+                        "({}).checked_div_euclid({}).expect(\"Division by zero or overflow\")",
+                        ls, rs
+                    ))
+                }
+                BinOp::Mod => {
+                    return Some(format!(
+                        "({}).checked_rem_euclid({}).expect(\"Modulo by zero or overflow\")",
+                        ls, rs
+                    ))
+                }
                 BinOp::Eq => "==",
                 BinOp::Neq => "!=",
                 BinOp::Lt => "<",
@@ -328,7 +364,10 @@ fn try_emit_direct_expr(expr: &LirExpr) -> Option<String> {
                     let _ = write!(s, " else if {} {{ {} }}", gs, bs);
                 }
             }
-            let _ = write!(s, " else {{ unreachable!(\"GCL guard totality proved\") }}");
+            let _ = write!(
+                s,
+                " else {{ panic!(\"if..fi aborted: no guard satisfied (¬BB)\") }}"
+            );
             Some(s)
         }
         LirExpr::GuardedLoop {
@@ -408,12 +447,29 @@ fn emit_lir_val_expr(expr: &LirExpr, indent: usize) -> String {
             "match {} {{ BilVal::Int(i) => BilVal::Int(i.checked_neg().expect(\"Integer negation overflow\")), BilVal::Float(f) => BilVal::Float(-f), _ => panic!(\"-\") }}",
             emit_lir_val_expr(inner, indent)
         ),
-        LirExpr::Binary(op, l, r) => format!(
-            "eval_binop({:?}, {}, {})",
-            op.to_string(),
-            emit_lir_val_expr(l, indent),
-            emit_lir_val_expr(r, indent)
-        ),
+        LirExpr::Binary(op, l, r) => match op {
+            BinOp::And => format!(
+                "(match {} {{ BilVal::Bool(false) => BilVal::Bool(false), BilVal::Bool(true) => match {} {{ BilVal::Bool(b) => BilVal::Bool(b), other => panic!(\"Type error in &&: {{:?}}\", other) }}, other => panic!(\"Type error in &&: {{:?}}\", other) }})",
+                emit_lir_val_expr(l, indent),
+                emit_lir_val_expr(r, indent)
+            ),
+            BinOp::Or => format!(
+                "(match {} {{ BilVal::Bool(true) => BilVal::Bool(true), BilVal::Bool(false) => match {} {{ BilVal::Bool(b) => BilVal::Bool(b), other => panic!(\"Type error in ||: {{:?}}\", other) }}, other => panic!(\"Type error in ||: {{:?}}\", other) }})",
+                emit_lir_val_expr(l, indent),
+                emit_lir_val_expr(r, indent)
+            ),
+            BinOp::Implies => format!(
+                "(match {} {{ BilVal::Bool(false) => BilVal::Bool(true), BilVal::Bool(true) => match {} {{ BilVal::Bool(b) => BilVal::Bool(b), other => panic!(\"Type error in =>: {{:?}}\", other) }}, other => panic!(\"Type error in =>: {{:?}}\", other) }})",
+                emit_lir_val_expr(l, indent),
+                emit_lir_val_expr(r, indent)
+            ),
+            _ => format!(
+                "eval_binop({:?}, {}, {})",
+                op.to_string(),
+                emit_lir_val_expr(l, indent),
+                emit_lir_val_expr(r, indent)
+            ),
+        },
         LirExpr::List(items) => {
             let parts: Vec<String> = items
                 .iter()
@@ -482,7 +538,7 @@ fn emit_lir_val_expr(expr: &LirExpr, indent: usize) -> String {
                     in_s
                 ),
                 "sum" => format!(
-                    "match {} {{ BilVal::List(l) => BilVal::Int(l.iter().filter_map(|x| if let BilVal::Int(v) = x {{ Some(*v) }} else {{ None }}).sum()), _ => panic!(\"sum\") }}",
+                    "match {} {{ BilVal::List(l) => BilVal::Int(l.iter().filter_map(|x| if let BilVal::Int(v) = x {{ Some(*v) }} else {{ None }}).fold(0i64, |acc, v| acc.checked_add(v).expect(\"Integer addition overflow\"))), _ => panic!(\"sum\") }}",
                     in_s
                 ),
                 "first" => format!(
@@ -574,13 +630,20 @@ fn emit_lir_val_expr(expr: &LirExpr, indent: usize) -> String {
                     LirAction::ReturnExpr(e) => emit_lir_val_expr(e, indent + 2),
                     LirAction::AssignState(ups) => {
                         let mut up_s = String::from("{\n");
-                        for (v, ue) in ups {
+                        for (u_idx, (_, ue)) in ups.iter().enumerate() {
                             let _ = writeln!(
                                 up_s,
-                                "{}            let _nv = {}; env.insert({:?}.to_string(), _nv);",
+                                "{}            let _nv_{} = {};",
                                 pad,
+                                u_idx,
                                 emit_lir_val_expr(ue, indent + 3),
-                                v
+                            );
+                        }
+                        for (u_idx, (v, _)) in ups.iter().enumerate() {
+                            let _ = writeln!(
+                                up_s,
+                                "{}            env.insert({:?}.to_string(), _nv_{});",
+                                pad, v, u_idx
                             );
                         }
                         let _ = write!(up_s, "{}            BilVal::Unit\n{}        }}", pad, pad);
@@ -868,7 +931,10 @@ pub fn compile_native_binary(
 
     if !status.status.success() {
         let stderr = String::from_utf8_lossy(&status.stderr);
-        return Err(format!("Native AOT compilation (`rustc`) failed:\n{}", stderr));
+        return Err(format!(
+            "Native AOT compilation (`rustc`) failed:\n{}",
+            stderr
+        ));
     }
 
     Ok(NativeBuildReport {
@@ -902,4 +968,3 @@ mod aot_prelude_check {
         assert_eq!(BilVal::Int(42).to_string(), "42");
     }
 }
-

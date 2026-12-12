@@ -1,4 +1,4 @@
-use bil::{ model_check_source, smt::Verdict, verify_source };
+use bil::{model_check_source, smt::Verdict, verify_source};
 
 #[test]
 fn test_p0_1_false_lemma_not_proved_and_not_assumed() {
@@ -318,7 +318,9 @@ fn test_p0_4_capture_avoiding_complete_subst_and_eval_error_refutes() {
     let let_obs = verify_source(let_iffi_src).expect("typecheck let_wrapped_bad_if");
     let let_totality = let_obs
         .iter()
-        .find(|o| o.fn_name == "let_wrapped_bad_if" && o.kind.to_string().contains("Guard Totality"))
+        .find(|o| {
+            o.fn_name == "let_wrapped_bad_if" && o.kind.to_string().contains("Guard Totality")
+        })
         .expect("LetIn wrapping IfFi must still emit Guard Totality obligation");
     assert!(!let_totality.verified);
 }
@@ -463,7 +465,8 @@ fn test_p3_2_and_p3_3_symbolic_bmc_and_compilation_session() {
         let init_ok = 1
     "#;
 
-    let mut session = CompilationSession::from_source(safe_counter_src).expect("session from_source");
+    let mut session =
+        CompilationSession::from_source(safe_counter_src).expect("session from_source");
     let mc_reports = session.model_check(500).expect("explicit model check");
     assert_eq!(mc_reports.len(), 1);
     assert!(mc_reports[0].violations.is_empty());
@@ -473,8 +476,12 @@ fn test_p3_2_and_p3_3_symbolic_bmc_and_compilation_session() {
 
     let bmc_reports = symbolic_bmc_program(&session.program, &session.ontology, 6, Prover::Auto);
     assert_eq!(bmc_reports.len(), 1);
-    assert!(bmc_reports[0].smt2_script.contains("(declare-const count__0 Int)"));
-    assert!(bmc_reports[0].smt2_script.contains("(declare-const count__6 Int)"));
+    assert!(bmc_reports[0]
+        .smt2_script
+        .contains("(declare-const count__0 Int)"));
+    assert!(bmc_reports[0]
+        .smt2_script
+        .contains("(declare-const count__6 Int)"));
     if bmc_reports[0].verdict != Verdict::Skipped {
         assert!(bmc_reports[0].safe_up_to_k);
     }
@@ -493,14 +500,18 @@ fn test_p3_2_and_p3_3_symbolic_bmc_and_compilation_session() {
         }
     "#;
     let buggy_session = CompilationSession::from_source(buggy_counter_src).expect("buggy session");
-    let buggy_bmc = symbolic_bmc_program(&buggy_session.program, &buggy_session.ontology, 4, Prover::Auto);
+    let buggy_bmc = symbolic_bmc_program(
+        &buggy_session.program,
+        &buggy_session.ontology,
+        4,
+        Prover::Auto,
+    );
     assert_eq!(buggy_bmc.len(), 1);
     if buggy_bmc[0].verdict != Verdict::Skipped {
         assert_eq!(buggy_bmc[0].verdict, Verdict::Consistent);
         assert!(!buggy_bmc[0].safe_up_to_k);
     }
 }
-
 
 fn prover_result(verdict: Verdict, stdout: &str, detail: &str) -> bil::smt::ProverResult {
     bil::smt::ProverResult {
@@ -523,7 +534,13 @@ fn test_decide_status_covers_every_verdict_arm() {
     let skipped = prover_result(Verdict::Skipped, "", "z3 binary not found");
 
     // A concrete bounded counterexample wins over every SMT verdict, including none.
-    for smt in [Some(&unsat), Some(&sat), Some(&unknown), Some(&skipped), None] {
+    for smt in [
+        Some(&unsat),
+        Some(&sat),
+        Some(&unknown),
+        Some(&skipped),
+        None,
+    ] {
         assert_eq!(
             decide_status(Some("{ x = 1 }".into()), 4, smt),
             Status::Refuted {
@@ -605,7 +622,8 @@ fn test_parse_smt_model_renders_constants_like_bounded_counterexamples() {
     );
 
     // cvc5 layout, plus uninterpreted predicates with arguments, which are not inputs.
-    let cvc5 = "sat\n(\n(define-fun is_Person ((_arg_1 Entity)) Bool false)\n(define-fun y () Int 5)\n)\n";
+    let cvc5 =
+        "sat\n(\n(define-fun is_Person ((_arg_1 Entity)) Bool false)\n(define-fun y () Int 5)\n)\n";
     assert_eq!(parse_smt_model(cvc5).as_deref(), Some("{ y = 5 }"));
 
     // No model at all (plain sat, unknown, or garbage) yields None.
@@ -666,13 +684,20 @@ fn bounded_check_samples_large_spaces_within_budget_and_says_so() {
         Status::BoundedOnly { samples, space } => {
             assert_eq!(*samples, SAMPLE_BUDGET);
             assert!(*space > SAMPLE_BUDGET, "{space}");
-            assert!(total.status.to_string().contains(&format!("{samples} of {space} samples")));
+            assert!(total
+                .status
+                .to_string()
+                .contains(&format!("{samples} of {space} samples")));
         }
         other => panic!("expected sampled BoundedOnly, got {other:?}"),
     }
     // The fixed-seed sample still hits a = 4242 with b + c + d = 0.
     let bug = obs.iter().find(|o| o.fn_name == "bug").unwrap();
-    assert!(matches!(bug.status, Status::Refuted { .. }), "{:?}", bug.status);
+    assert!(
+        matches!(bug.status, Status::Refuted { .. }),
+        "{:?}",
+        bug.status
+    );
 }
 
 #[test]
@@ -948,7 +973,8 @@ fn do_od_recursive_invariant_soundness_rejects_broken_invariants_variants_and_no
 }
 
 #[test]
-fn recursive_uf_qualification_rejects_nondet_helper_failing_base_helper_and_unused_let_divergence() {
+fn recursive_uf_qualification_rejects_nondet_helper_failing_base_helper_and_unused_let_divergence()
+{
     use bil::wp::{ObligationKind, Status};
 
     let src = r#"
@@ -1035,8 +1061,7 @@ fn recursive_uf_qualification_rejects_nondet_helper_failing_base_helper_and_unus
     let b0 = obs
         .iter()
         .find(|o| {
-            o.fn_name == "rec_with_bad_base"
-                && o.kind == ObligationKind::IfFiBranchPostcondition(0)
+            o.fn_name == "rec_with_bad_base" && o.kind == ObligationKind::IfFiBranchPostcondition(0)
         })
         .expect("missing rec_with_bad_base branch 0");
     assert!(
@@ -1073,5 +1098,115 @@ fn recursive_uf_qualification_rejects_nondet_helper_failing_base_helper_and_unus
         !matches!(c3.status, Status::Proved { .. }),
         "caller_of_sneaky_div must NOT be PROVED, got {:?}",
         c3.status
+    );
+}
+
+#[test]
+fn requires_runtime_error_refutes_instead_of_silently_passing() {
+    use bil::wp::Status;
+
+    let src = r#"
+spec S(x: Int) -> Int
+  requires true
+  ensures  result == x
+
+fn f(x: Int) -> Int
+  refines S
+  requires (x / 0) == 0
+  ensures  result == x
+=
+  x
+"#;
+    let obs = verify_source(src).expect("should verify");
+    let has_refuted = obs.iter().any(|o| {
+        o.fn_name == "f"
+            && matches!(
+                &o.status,
+                Status::Refuted { counterexample } if counterexample.contains("error") || counterexample.contains("Division") || counterexample.contains("division")
+            )
+    });
+    assert!(
+        has_refuted,
+        "runtime error in `requires` must refute the obligation, got: {:?}",
+        obs
+    );
+}
+
+#[test]
+fn eval_vm_and_native_aot_share_short_circuit_sum_overflow_and_simultaneous_assign_parity() {
+    use bil::{build_native_source, run_source, run_vm_source};
+    use std::fs;
+    use std::process::Command;
+
+    // 1. Short-circuiting `&&`, `||`, `=>` must not evaluate a diverging RHS.
+    let sc_src = r#"
+let a: Bool = false && ((1 / 0) == 0)
+let b: Bool = true || ((1 / 0) == 0)
+let c: Bool = false => ((1 / 0) == 0)
+let swap_out: Int =
+  do x = 10, y = 20, step = 0
+    invariant step >= 0
+    variant   1 - step
+  :
+    step == 0 -> x := y, y := x, step := step + 1
+  od
+  then (x * 100 + y)
+"#;
+    let (eval_res, _) =
+        run_source(sc_src, 0, false).expect("eval short-circuit + swap should succeed");
+    let (vm_res, _) = run_vm_source(sc_src, 0).expect("vm short-circuit + swap should succeed");
+    assert_eq!(eval_res, vm_res);
+    let swap_val = eval_res
+        .iter()
+        .find(|(k, _)| k == "swap_out")
+        .map(|(_, v)| v.to_string());
+    assert_eq!(swap_val.as_deref(), Some("2010"));
+
+    let sc_bin = std::env::temp_dir().join(format!("bil_parity_sc_{}", std::process::id()));
+    build_native_source(sc_src, &sc_bin).expect("native AOT build should succeed");
+    let sc_out = Command::new(&sc_bin)
+        .output()
+        .expect("run native AOT binary");
+    let _ = fs::remove_file(&sc_bin);
+    assert!(
+        sc_out.status.success(),
+        "native AOT short-circuit/swap should exit 0: {:?}",
+        sc_out
+    );
+    let sc_stdout = String::from_utf8_lossy(&sc_out.stdout);
+    assert!(sc_stdout.contains("a = false"), "stdout: {}", sc_stdout);
+    assert!(sc_stdout.contains("b = true"), "stdout: {}", sc_stdout);
+    assert!(sc_stdout.contains("c = true"), "stdout: {}", sc_stdout);
+    assert!(
+        sc_stdout.contains("swap_out = 2010"),
+        "stdout: {}",
+        sc_stdout
+    );
+
+    // 2. Checked `sum` overflow in pipe stage must fail/panic in all 3 backends.
+    let ov_src = "let ov: Int = [9223372036854775807, 1] |> sum()\n";
+    let eval_err = run_source(ov_src, 0, false).expect_err("eval sum overflow must fail");
+    let vm_err = run_vm_source(ov_src, 0).expect_err("vm sum overflow must fail");
+    assert!(
+        eval_err.contains("overflow") || eval_err.contains("Overflow"),
+        "eval_err: {}",
+        eval_err
+    );
+    assert!(
+        vm_err.contains("overflow") || vm_err.contains("Overflow"),
+        "vm_err: {}",
+        vm_err
+    );
+
+    let ov_bin = std::env::temp_dir().join(format!("bil_parity_ov_{}", std::process::id()));
+    build_native_source(ov_src, &ov_bin)
+        .expect("native AOT build for overflow test should succeed");
+    let ov_out = Command::new(&ov_bin)
+        .output()
+        .expect("run native AOT overflow binary");
+    let _ = fs::remove_file(&ov_bin);
+    assert!(
+        !ov_out.status.success(),
+        "native AOT pipe sum overflow must panic/exit non-zero"
     );
 }

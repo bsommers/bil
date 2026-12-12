@@ -21,6 +21,10 @@ pub enum BytecodeOp {
     PopVar(String),
     Unary(UnaryOp),
     Binary(BinOp),
+    ShortCircuit {
+        op: BinOp,
+        rhs: Vec<BytecodeOp>,
+    },
     MakeList(usize),
     MakeStruct {
         concept: String,
@@ -152,9 +156,19 @@ fn compile_expr(expr: &LirExpr, out: &mut Vec<BytecodeOp>) {
             out.push(BytecodeOp::Unary(*op));
         }
         LirExpr::Binary(op, l, r) => {
-            compile_expr(l, out);
-            compile_expr(r, out);
-            out.push(BytecodeOp::Binary(*op));
+            if matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) {
+                compile_expr(l, out);
+                let mut rhs_code = Vec::new();
+                compile_expr(r, &mut rhs_code);
+                out.push(BytecodeOp::ShortCircuit {
+                    op: *op,
+                    rhs: rhs_code,
+                });
+            } else {
+                compile_expr(l, out);
+                compile_expr(r, out);
+                out.push(BytecodeOp::Binary(*op));
+            }
         }
         LirExpr::List(items) => {
             for it in items {
@@ -405,7 +419,11 @@ impl BytecodeVm {
             let mut env = BTreeMap::new();
             let aval = self.exec_code(&acode, &mut env)?;
             if aval != Value::Bool(true) {
-                return Err(format!("VM runtime assertion #{} failed (evaluated to {})", idx + 1, aval));
+                return Err(format!(
+                    "VM runtime assertion #{} failed (evaluated to {})",
+                    idx + 1,
+                    aval
+                ));
             }
         }
         Ok(results)
@@ -463,7 +481,7 @@ impl BytecodeVm {
                     saved_vars.push((name.clone(), prev));
                 }
                 BytecodeOp::PopVar(name) => {
-                    if let Some(( popped_name, prev)) = saved_vars.pop() {
+                    if let Some((popped_name, prev)) = saved_vars.pop() {
                         if &popped_name == name {
                             if let Some(p) = prev {
                                 env.insert(name.clone(), p);
@@ -483,6 +501,30 @@ impl BytecodeVm {
                     let l = stack.pop().ok_or("VM stack underflow on Binary lhs")?;
                     let res = crate::semantics::eval_binary_value(*bop, l, r)?;
                     stack.push(res);
+                }
+                BytecodeOp::ShortCircuit { op, rhs } => {
+                    let l = stack
+                        .pop()
+                        .ok_or("VM stack underflow on ShortCircuit lhs")?;
+                    let lb = match l {
+                        Value::Bool(b) => b,
+                        other => {
+                            return Err(format!("Unsupported binary op {} on {}", op, other));
+                        }
+                    };
+                    let short = match (op, lb) {
+                        (BinOp::And, false) => Some(false),
+                        (BinOp::Or, true) => Some(true),
+                        (BinOp::Implies, false) => Some(true),
+                        _ => None,
+                    };
+                    if let Some(res) = short {
+                        stack.push(Value::Bool(res));
+                    } else {
+                        let r = self.exec_code(rhs, env)?;
+                        let res = crate::semantics::eval_binary_value(*op, Value::Bool(lb), r)?;
+                        stack.push(res);
+                    }
                 }
                 BytecodeOp::MakeList(n) => {
                     let start = stack.len().saturating_sub(*n);
@@ -698,7 +740,9 @@ impl BytecodeVm {
             }
         }
 
-        stack.pop().ok_or_else(|| "VM empty stack at end of block".into())
+        stack
+            .pop()
+            .ok_or_else(|| "VM empty stack at end of block".into())
     }
 
     fn exec_call(&mut self, func: &str, args: Vec<Value>) -> Result<Value, String> {
@@ -760,7 +804,10 @@ impl BytecodeVm {
                 _ => Err("Pipe 'sum' expects List<Int>".into()),
             },
             "first" => match input {
-                Value::List(l) => l.first().cloned().ok_or_else(|| "Empty list in first".into()),
+                Value::List(l) => l
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Empty list in first".into()),
                 _ => Err("Pipe 'first' expects List".into()),
             },
             "last" => match input {

@@ -1,7 +1,8 @@
 //! Command-line interface dispatcher and interactive REPL for `bil`.
 
 use crate::{
-    build_native_source, emit_verus_source, lower_ir_source, ontology::transpile_ontologic_sexpr,
+    build_native_source, emit_verus_source, lower_ir_source,
+    ontology::transpile_ontologic_sexpr,
     prove_subsumption_source, run_source, run_vm_source,
     smt::{Prover, SubsumptionResult, Verdict},
     solve_ontology_source,
@@ -28,9 +29,13 @@ pub fn print_usage() {
     eprintln!("  bil vm <file.bil> [--seed N] [--dump-bytecode] Execute Ghost-Erased LIR on the Register/Stack Bytecode VM");
     eprintln!("  bil build <file.bil> [-o <out_bin>]    Compile Ghost-Erased LIR to a standalone native ELF binary");
     eprintln!("  bil all <file.bil> [--seed N] [--trace] Run check + verify + model-check + run");
-    eprintln!("  bil dump-ir <file.bil> [--level hir|vir|lir|all] Inspect 3-Level IR (HIR -> VIR -> LIR)");
+    eprintln!(
+        "  bil dump-ir <file.bil> [--level hir|vir|lir|all] Inspect 3-Level IR (HIR -> VIR -> LIR)"
+    );
     eprintln!("  bil emit-verus <file.bil>              Emit provably correct Verus Rust code (verus! {{ ... }})");
-    eprintln!("  bil import-ontologic <file.logic>      Convert OntoLogic S-expression (.logic) to .bil");
+    eprintln!(
+        "  bil import-ontologic <file.logic>      Convert OntoLogic S-expression (.logic) to .bil"
+    );
     eprintln!("  bil repl                               Start interactive bil shell");
 }
 
@@ -578,8 +583,17 @@ pub fn run_cli(args: &[String]) -> i32 {
                                         rep.max_depth,
                                         rep.max_branching_factor
                                     );
+                                    if let Some(reason) = &rep.temporal_skipped_reason {
+                                        println!("  [LTL SKIPPED] {}", reason);
+                                    }
                                     for tr in &rep.temporal_results {
-                                        let badge = if tr.verified { "PROVED" } else { "FAILED" };
+                                        let badge = if tr.verified {
+                                            "PROVED"
+                                        } else if tr.counterexample.is_none() && !rep.complete {
+                                            "INCONCLUSIVE (truncated)"
+                                        } else {
+                                            "FAILED"
+                                        };
                                         println!(
                                             "  [LTL {}] temporal `{}`: {}",
                                             badge, tr.name, tr.formula_desc
@@ -596,8 +610,14 @@ pub fn run_cli(args: &[String]) -> i32 {
                                         }
                                     } else {
                                         for v in &rep.violations {
-                                            println!("  [VIOLATION] {} at state {}", v.kind, v.state_str);
-                                            println!("  Counterexample Trace ({} steps):", v.trace.len());
+                                            println!(
+                                                "  [VIOLATION] {} at state {}",
+                                                v.kind, v.state_str
+                                            );
+                                            println!(
+                                                "  Counterexample Trace ({} steps):",
+                                                v.trace.len()
+                                            );
                                             for line in &v.trace {
                                                 println!("    {}", line);
                                             }

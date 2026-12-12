@@ -105,7 +105,13 @@ pub fn lower_program(program: &mut Program) -> Result<(), ParseError> {
         let before = counts(sys);
         let generated = lower_system(sys)?;
         if spanned {
-            out.extend(rebuild_spans(slice, &before, &counts(sys), sys.span, &generated));
+            out.extend(rebuild_spans(
+                slice,
+                &before,
+                &counts(sys),
+                sys.span,
+                &generated,
+            ));
         }
     }
     if spanned {
@@ -155,7 +161,10 @@ fn rebuild_spans(
         for g in generated {
             out.extend(std::iter::repeat_n(g.span, g.updates));
         }
-        debug_assert_eq!(new, kept + generated.iter().map(|g| g.updates).sum::<usize>());
+        debug_assert_eq!(
+            new,
+            kept + generated.iter().map(|g| g.updates).sum::<usize>()
+        );
     }
     debug_assert_eq!(at + before.deadlines, old.len());
     out
@@ -180,9 +189,15 @@ fn lower_system(sys: &mut SystemDecl) -> Result<Vec<Generated>, ParseError> {
             clocks[1].span,
         ));
     }
+    if deadlines.is_empty() {
+        return Ok(Vec::new());
+    }
     let Some(clock) = clocks.first() else {
         return Err(err(
-            format!("`deadline` in system `{}` needs a `clock` declaring the scan period", sys.name),
+            format!(
+                "`deadline` in system `{}` needs a `clock` declaring the scan period",
+                sys.name
+            ),
             deadlines[0].span,
         ));
     };
@@ -198,7 +213,10 @@ fn lower_system(sys: &mut SystemDecl) -> Result<Vec<Generated>, ParseError> {
     }
     for tr in &sys.transitions {
         if let Some((name, _)) = tr.updates.iter().find(|(n, _)| n.starts_with("__")) {
-            return Err(err(format!("update of `{name}` uses the reserved `__` prefix"), at));
+            return Err(err(
+                format!("update of `{name}` uses the reserved `__` prefix"),
+                at,
+            ));
         }
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -210,7 +228,10 @@ fn lower_system(sys: &mut SystemDecl) -> Result<Vec<Generated>, ParseError> {
         ] {
             if sys.invariants.iter().any(|i| i.name == generated) {
                 return Err(err(
-                    format!("invariant `{generated}` collides with the one generated for deadline `{}`", d.name),
+                    format!(
+                        "invariant `{generated}` collides with the one generated for deadline `{}`",
+                        d.name
+                    ),
                     d.span,
                 ));
             }

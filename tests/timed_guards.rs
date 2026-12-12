@@ -60,7 +60,10 @@ fn parses_clock_and_deadline() {
 
 #[test]
 fn rejects_unknown_unit() {
-    let src = system("clock scan period 1ms\n  deadline Cut: detected => heater_off within 3mss", 1);
+    let src = system(
+        "clock scan period 1ms\n  deadline Cut: detected => heater_off within 3mss",
+        1,
+    );
     let (code, t) = run("check", "bad_unit", &src);
     assert_ne!(code, Some(0), "{t}");
     assert!(t.contains("unit"), "{t}");
@@ -68,7 +71,10 @@ fn rejects_unknown_unit() {
 
 #[test]
 fn rejects_zero_duration() {
-    let src = system("clock scan period 0ms\n  deadline Cut: detected => heater_off within 3ms", 1);
+    let src = system(
+        "clock scan period 0ms\n  deadline Cut: detected => heater_off within 3ms",
+        1,
+    );
     let (code, t) = run("check", "zero", &src);
     assert_ne!(code, Some(0), "{t}");
     assert!(t.contains("positive"), "{t}");
@@ -204,11 +210,21 @@ fn lowered_system_keeps_span_table_aligned() {
 
 #[test]
 fn type_error_in_a_deadline_points_at_the_deadline() {
-    let src = system("clock scan period 1ms\n  deadline Cut: wait => heater_off within 3ms", 1);
-    let line = src.lines().position(|l| l.contains("deadline Cut")).unwrap() + 1;
+    let src = system(
+        "clock scan period 1ms\n  deadline Cut: wait => heater_off within 3ms",
+        1,
+    );
+    let line = src
+        .lines()
+        .position(|l| l.contains("deadline Cut"))
+        .unwrap()
+        + 1;
     let (code, t) = run("check", "type_error_span", &src);
     assert_ne!(code, Some(0), "{t}");
-    assert!(t.contains(&format!("{line}:")), "expected line {line} in: {t}");
+    assert!(
+        t.contains(&format!("{line}:")),
+        "expected line {line} in: {t}"
+    );
 }
 
 #[test]
@@ -249,8 +265,10 @@ fn reserved_prefix_update_is_rejected() {
 
 #[test]
 fn invariant_named_like_generated_one_is_rejected() {
-    let src = system(&deadline("1ms", "3ms"), 2)
-        .replace("terminal heater_off", "invariant Deadline_Cut: true\n  terminal heater_off");
+    let src = system(&deadline("1ms", "3ms"), 2).replace(
+        "terminal heater_off",
+        "invariant Deadline_Cut: true\n  terminal heater_off",
+    );
     let (code, t) = run("check", "name_clash", &src);
     assert_ne!(code, Some(0), "{t}");
     assert!(t.contains("Deadline_Cut"), "{t}");
@@ -258,7 +276,10 @@ fn invariant_named_like_generated_one_is_rejected() {
 
 #[test]
 fn huge_within_does_not_overflow() {
-    let src = system(&deadline("9223372036854775807us", "9223372036854775807us"), 2);
+    let src = system(
+        &deadline("9223372036854775807us", "9223372036854775807us"),
+        2,
+    );
     let (code, t) = run("check", "huge", &src);
     assert!(!t.contains("overflow"), "{t}");
     assert_ne!(code, Some(101), "{t}");
@@ -280,4 +301,21 @@ fn halted_with_latch_set_and_no_response_fails() {
     let (code, t) = run("model-check", "halted", src);
     assert_eq!(code, Some(1), "{t}");
     assert!(t.contains("Stall_Cut"), "{t}");
+}
+
+#[test]
+fn clock_without_deadlines_is_accepted_and_model_checks() {
+    let src = "system ClockOnly {
+  state n: Int = 0
+  clock scan period 1ms
+  invariant NonNeg: n >= 0
+  terminal n == 2
+  transition
+     n < 2 -> n := n + 1
+}
+";
+    let (check_code, check_out) = run("check", "clock_only", src);
+    assert_eq!(check_code, Some(0), "{check_out}");
+    let (mc_code, mc_out) = run("model-check", "clock_only", src);
+    assert_eq!(mc_code, Some(0), "{mc_out}");
 }

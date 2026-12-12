@@ -18,11 +18,20 @@ use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Status {
-    Proved { by: String },
-    Refuted { counterexample: String },
+    Proved {
+        by: String,
+    },
+    Refuted {
+        counterexample: String,
+    },
     /// `samples` assignments were evaluated out of a space of `space` (equal when exhaustive).
-    BoundedOnly { samples: usize, space: usize },
-    Unknown { reason: String },
+    BoundedOnly {
+        samples: usize,
+        space: usize,
+    },
+    Unknown {
+        reason: String,
+    },
 }
 
 impl fmt::Display for Status {
@@ -44,7 +53,14 @@ pub fn decide_status(
     samples: usize,
     smt: Option<&ProverResult>,
 ) -> Status {
-    decide_status_sampled(bounded_ce, Samples { evaluated: samples, space: samples }, smt)
+    decide_status_sampled(
+        bounded_ce,
+        Samples {
+            evaluated: samples,
+            space: samples,
+        },
+        smt,
+    )
 }
 
 /// [`decide_status`] for a bounded check that may have sampled only part of its space.
@@ -57,7 +73,14 @@ pub fn decide_status_sampled(
     if let Some(ce) = bounded_ce {
         return Status::Refuted { counterexample: ce };
     }
-    match smt.map(|r| (&r.verdict, r.prover.as_str(), r.stdout.as_str(), r.detail.as_str())) {
+    match smt.map(|r| {
+        (
+            &r.verdict,
+            r.prover.as_str(),
+            r.stdout.as_str(),
+            r.detail.as_str(),
+        )
+    }) {
         Some((Verdict::Inconsistent, prover, _, _)) => Status::Proved {
             by: prover.to_string(),
         },
@@ -102,19 +125,42 @@ impl fmt::Display for ObligationKind {
         match self {
             ObligationKind::IfFiGuardTotality => write!(f, "if..fi Guard Totality (BB = ∨ Gi)"),
             ObligationKind::IfFiBranchPostcondition(i) => {
-                write!(f, "if..fi Branch #{} Postcondition (G{} => wp(S{}, Q))", i + 1, i + 1, i + 1)
+                write!(
+                    f,
+                    "if..fi Branch #{} Postcondition (G{} => wp(S{}, Q))",
+                    i + 1,
+                    i + 1,
+                    i + 1
+                )
             }
             ObligationKind::DoOdInitialization => {
                 write!(f, "do..od Invariant Initialization (Pre => I)")
             }
             ObligationKind::DoOdPreservation(i) => {
-                write!(f, "do..od Invariant Preservation Branch #{} (I ∧ G{} => wp(S{}, I))", i + 1, i + 1, i + 1)
+                write!(
+                    f,
+                    "do..od Invariant Preservation Branch #{} (I ∧ G{} => wp(S{}, I))",
+                    i + 1,
+                    i + 1,
+                    i + 1
+                )
             }
             ObligationKind::DoOdVariantNonNegative(i) => {
-                write!(f, "do..od Variant Non-Negativity Branch #{} (I ∧ G{} => V >= 0)", i + 1, i + 1)
+                write!(
+                    f,
+                    "do..od Variant Non-Negativity Branch #{} (I ∧ G{} => V >= 0)",
+                    i + 1,
+                    i + 1
+                )
             }
             ObligationKind::DoOdVariantDecrease(i) => {
-                write!(f, "do..od Variant Strict Decrease Branch #{} (I ∧ G{} => wp(S{}, V < V0))", i + 1, i + 1, i + 1)
+                write!(
+                    f,
+                    "do..od Variant Strict Decrease Branch #{} (I ∧ G{} => wp(S{}, V < V0))",
+                    i + 1,
+                    i + 1,
+                    i + 1
+                )
             }
             ObligationKind::DoOdExitPostcondition => {
                 write!(f, "do..od Exit Correctness (I ∧ ¬BB => Post)")
@@ -123,10 +169,18 @@ impl fmt::Display for ObligationKind {
                 write!(f, "Function Contract (Pre => wp(Body, Post))")
             }
             ObligationKind::RefinementPrecondition(spec) => {
-                write!(f, "Refinement Weakened Precondition (Pre_{} => Pre_impl)", spec)
+                write!(
+                    f,
+                    "Refinement Weakened Precondition (Pre_{} => Pre_impl)",
+                    spec
+                )
             }
             ObligationKind::RefinementPostcondition(spec) => {
-                write!(f, "Refinement Strengthened Postcondition (Post_impl => Post_{})", spec)
+                write!(
+                    f,
+                    "Refinement Strengthened Postcondition (Post_impl => Post_{})",
+                    spec
+                )
             }
             ObligationKind::ProofLemma => {
                 write!(f, "Verus Ghost Proof Lemma ((Requires ∧ Body) => Ensures)")
@@ -398,8 +452,8 @@ fn infer_do_od_state_params(
         .into_iter()
         .map(|(name, ty)| {
             let resolved = type_env.apply(&ty);
-            let texpr = type_to_type_expr(&resolved)
-                .unwrap_or_else(|| TypeExpr::Named("Int".into()));
+            let texpr =
+                type_to_type_expr(&resolved).unwrap_or_else(|| TypeExpr::Named("Int".into()));
             Param { name, ty: texpr }
         })
         .collect()
@@ -422,7 +476,11 @@ fn qualify_verified_recursive_fn(
     if f.variant.is_none() || !expr_calls_fn(&f.body, &f.name) {
         return false;
     }
-    if fn_obs.is_empty() || !fn_obs.iter().all(|o| matches!(o.status, Status::Proved { .. })) {
+    if fn_obs.is_empty()
+        || !fn_obs
+            .iter()
+            .all(|o| matches!(o.status, Status::Proved { .. }))
+    {
         return false;
     }
     if f.params
@@ -493,7 +551,11 @@ fn qualify_verified_recursive_fn(
     };
     let sample_call = Expr::Call {
         func: f.name.clone(),
-        args: f.params.iter().map(|pm| Expr::Var(pm.name.clone())).collect(),
+        args: f
+            .params
+            .iter()
+            .map(|pm| Expr::Var(pm.name.clone()))
+            .collect(),
     };
     let probe_vc = Expr::Binary {
         op: BinOp::Eq,
@@ -947,7 +1009,8 @@ fn verify_program_body(
                             name: "result".into(),
                             ty: f.ret_ty.clone(),
                         });
-                        let vc_post_formula = implies(conj(pre.clone(), post.clone()), spec_ens.clone());
+                        let vc_post_formula =
+                            implies(conj(pre.clone(), post.clone()), spec_ens.clone());
                         let emitted = emit_vc_smt2_with_context(
                             program,
                             ontology,
@@ -976,14 +1039,14 @@ fn verify_program_body(
                         } else {
                             None
                         };
-                        let (smt_prover, smt_verdict, agreement) =
-                            if let Some(ref res) = smt_res {
-                                let agr = evaluate_vc_agreement(ok_post, res.verdict);
-                                (Some(res.prover.clone()), Some(res.verdict), Some(agr))
-                            } else {
-                                (None, None, None)
-                            };
-                        let status = decide_status_sampled(ce_post.clone(), samples_post, smt_res.as_ref());
+                        let (smt_prover, smt_verdict, agreement) = if let Some(ref res) = smt_res {
+                            let agr = evaluate_vc_agreement(ok_post, res.verdict);
+                            (Some(res.prover.clone()), Some(res.verdict), Some(agr))
+                        } else {
+                            (None, None, None)
+                        };
+                        let status =
+                            decide_status_sampled(ce_post.clone(), samples_post, smt_res.as_ref());
                         let verified =
                             matches!(status, Status::Proved { .. } | Status::BoundedOnly { .. });
                         let counterexample = match &status {
@@ -1021,7 +1084,11 @@ fn verify_program_body(
                             .map(|b| b.guard.clone())
                             .fold(Expr::Bool(false), disj);
                         let vc_totality = implies(pre.clone(), bb);
-                        batch_specs.push((ObligationKind::IfFiGuardTotality, Vec::new(), vc_totality));
+                        batch_specs.push((
+                            ObligationKind::IfFiGuardTotality,
+                            Vec::new(),
+                            vc_totality,
+                        ));
 
                         // Obligation B: Each branch satisfies Post: (Pre ∧ Gi) => wp(Si, Post)
                         // When a function declares `variant` without `ensures`, keep EVERY
@@ -1191,12 +1258,7 @@ fn verify_program_body(
                                 smt2_script.as_ref().map(|script| {
                                     let res = attach_model(run_smt_prover(p, script), script);
                                     filter_spurious_uf_model(
-                                        program,
-                                        ontology,
-                                        &f.params,
-                                        &vc_direct,
-                                        uses_uf,
-                                        res,
+                                        program, ontology, &f.params, &vc_direct, uses_uf, res,
                                     )
                                 })
                             } else {
@@ -1209,7 +1271,8 @@ fn verify_program_body(
                                 } else {
                                     (None, None, None)
                                 };
-                            let status = decide_status_sampled(ce.clone(), samples, smt_res.as_ref());
+                            let status =
+                                decide_status_sampled(ce.clone(), samples, smt_res.as_ref());
                             let verified = matches!(
                                 status,
                                 Status::Proved { .. } | Status::BoundedOnly { .. }
@@ -1546,8 +1609,10 @@ fn check_refinement_execution(
     let mut interp = bounded_interpreter(program, ontology);
     let pre = f.requires.clone().unwrap_or(Expr::Bool(true));
     search_samples(&domains, |env| {
-        if interp.eval_expr(&pre, env).unwrap_or(Value::Bool(false)) != Value::Bool(true) {
-            return Sample::Pass;
+        match interp.eval_expr(&pre, env) {
+            Ok(Value::Bool(true)) => {}
+            Ok(_) => return Sample::Pass,
+            Err(e) => return Sample::from_error(env, &e),
         }
         match interp.eval_expr(&f.body, env) {
             Ok(res) => {
@@ -1580,9 +1645,8 @@ fn sample_domain_for_type(
     match ty {
         TypeExpr::Named(n) => match n.as_str() {
             "Int" | "Integer" => {
-                let mut set: BTreeSet<i64> = [-1, 0, 1, 2, 6, 12, 800, 950, 1250]
-                    .into_iter()
-                    .collect();
+                let mut set: BTreeSet<i64> =
+                    [-1, 0, 1, 2, 6, 12, 800, 950, 1250].into_iter().collect();
                 for &c in extra_ints {
                     if set.len() < 16 {
                         set.insert(c);
@@ -1643,10 +1707,7 @@ fn sample_domain_for_type(
                                         .iter()
                                         .map(|pty| {
                                             sample_domain_for_type(
-                                                pty,
-                                                ontology,
-                                                program,
-                                                extra_ints,
+                                                pty, ontology, program, extra_ints,
                                             )
                                             .into_iter()
                                             .next()
@@ -1721,7 +1782,11 @@ mod sample_plan_tests {
             let used: BTreeSet<usize> = plan.iter().map(|a| a[d]).collect();
             assert_eq!(used.len(), n, "every value of domain {d} is tried");
         }
-        assert_eq!(plan_samples(&sizes, 500).0, plan, "sampling is deterministic");
+        assert_eq!(
+            plan_samples(&sizes, 500).0,
+            plan,
+            "sampling is deterministic"
+        );
     }
 
     #[test]
@@ -1736,7 +1801,11 @@ mod sample_plan_tests {
             }
         }
         let rows = pairwise_rows(&sizes, 2_000).unwrap();
-        assert!(rows.len() < 300, "covering array stays small: {}", rows.len());
+        assert!(
+            rows.len() < 300,
+            "covering array stays small: {}",
+            rows.len()
+        );
         assert!(pairwise_rows(&[20; 12], SAMPLE_BUDGET).unwrap().len() < 1_000);
         // When the two largest domains alone exceed the budget, pairwise coverage is not attempted.
         assert_eq!(pairwise_rows(&[200, 100, 3], 10_000), None);

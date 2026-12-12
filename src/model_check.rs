@@ -24,6 +24,8 @@ pub struct ModelCheckReport {
     pub complete: bool,
     pub truncated_at: Option<usize>,
     pub temporal_results: Vec<TemporalCheckResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temporal_skipped_reason: Option<String>,
     pub violations: Vec<ModelViolation>,
 }
 
@@ -43,7 +45,10 @@ impl fmt::Display for ViolationKind {
                 write!(f, "Safety Invariant '{}' violated", name)
             }
             ViolationKind::Deadlock => {
-                write!(f, "Deadlock (¬BB: no transition guard enabled in non-terminal state)")
+                write!(
+                    f,
+                    "Deadlock (¬BB: no transition guard enabled in non-terminal state)"
+                )
             }
             ViolationKind::VariantNonDecreasing { prev, next, branch } => write!(
                 f,
@@ -89,7 +94,12 @@ fn encode_value_canonical(v: &Value, out: &mut String) {
             out.push_str("];");
         }
         Value::ConceptInstance { concept, fields } => {
-            out.push_str(&format!("R:{}:{}:{}:{{", concept.len(), concept, fields.len()));
+            out.push_str(&format!(
+                "R:{}:{}:{}:{{",
+                concept.len(),
+                concept,
+                fields.len()
+            ));
             for (k, fv) in fields {
                 out.push_str(&format!("{}:{}:", k.len(), k));
                 encode_value_canonical(fv, out);
@@ -264,6 +274,11 @@ fn model_check_system(
                     complete,
                     truncated_at,
                     temporal_results: Vec::new(),
+                    temporal_skipped_reason: if sys.temporals.is_empty() {
+                        None
+                    } else {
+                        Some("aborted early on invariant violation before checking temporal properties".into())
+                    },
                     violations,
                 });
             }
@@ -313,6 +328,11 @@ fn model_check_system(
                     complete,
                     truncated_at,
                     temporal_results: Vec::new(),
+                    temporal_skipped_reason: if sys.temporals.is_empty() {
+                        None
+                    } else {
+                        Some("aborted early on deadlock before checking temporal properties".into())
+                    },
                     violations,
                 });
             }
@@ -342,6 +362,11 @@ fn model_check_system(
                         complete,
                         truncated_at,
                         temporal_results: Vec::new(),
+                        temporal_skipped_reason: if sys.temporals.is_empty() {
+                            None
+                        } else {
+                            Some("aborted early on negative variant before checking temporal properties".into())
+                        },
                         violations,
                     });
                 }
@@ -359,9 +384,7 @@ fn model_check_system(
             let mut next_state = state.clone();
             let mut evaluated_updates = Vec::new();
             for (var, uexpr) in &tr.updates {
-                let nv = interp
-                    .eval_expr(uexpr, &state)
-                    .map_err(|e| e.to_string())?;
+                let nv = interp.eval_expr(uexpr, &state).map_err(|e| e.to_string())?;
                 evaluated_updates.push((var.clone(), nv));
             }
             for (var, nv) in evaluated_updates {
@@ -404,6 +427,11 @@ fn model_check_system(
                             complete,
                             truncated_at,
                             temporal_results: Vec::new(),
+                            temporal_skipped_reason: if sys.temporals.is_empty() {
+                                None
+                            } else {
+                                Some("aborted early on non-decreasing variant before checking temporal properties".into())
+                            },
                             violations,
                         });
                     }
@@ -467,7 +495,7 @@ fn model_check_system(
                     temporal_results.push(TemporalCheckResult {
                         name: temp.name.clone(),
                         formula_desc: fdesc,
-                        verified: true,
+                        verified: complete,
                         counterexample: None,
                     });
                 }
@@ -508,7 +536,7 @@ fn model_check_system(
                     temporal_results.push(TemporalCheckResult {
                         name: temp.name.clone(),
                         formula_desc: fdesc,
-                        verified: true,
+                        verified: complete,
                         counterexample: None,
                     });
                 }
@@ -558,7 +586,7 @@ fn model_check_system(
                     temporal_results.push(TemporalCheckResult {
                         name: temp.name.clone(),
                         formula_desc: fdesc,
-                        verified: true,
+                        verified: complete,
                         counterexample: None,
                     });
                 }
@@ -575,6 +603,7 @@ fn model_check_system(
         complete,
         truncated_at,
         temporal_results,
+        temporal_skipped_reason: None,
         violations,
     })
 }
@@ -599,6 +628,7 @@ fn check_eventually_from(
 
     // Collect subgraph V_not_q reachable from `start_id` via ¬Q paths
     let mut not_q_nodes = BTreeSet::new();
+    let mut not_q_parent: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     let mut bfs = VecDeque::new();
     not_q_nodes.insert(start_id);
     bfs.push_back(start_id);
@@ -609,7 +639,15 @@ fn check_eventually_from(
             // Only report a terminal ¬Q violation if `u` is a genuine terminal state,
             // NOT a frontier state whose outgoing transitions were truncated by `max_states`.
             if !truncated_frontier.contains(&u) {
-                let mut tr = reconstruct_trace(u, state_display, parent, transitions);
+                let mut tr = reconstruct_trace(start_id, state_display, parent, transitions);
+                extend_trace_with_not_q_path(
+                    &mut tr,
+                    start_id,
+                    u,
+                    &not_q_parent,
+                    state_display,
+                    transitions,
+                );
                 tr.push(format!(
                     "Halted in ¬Q terminal state: {{ {} }}",
                     state_display[u]
@@ -618,8 +656,9 @@ fn check_eventually_from(
             }
             continue;
         }
-        for &(_, v) in outs {
+        for &(br, v) in outs {
             if !q_holds[v] && not_q_nodes.insert(v) {
+                not_q_parent.insert(v, (u, br));
                 bfs.push_back(v);
             }
         }
@@ -651,8 +690,18 @@ fn check_eventually_from(
 
         if !has_unfair_exit {
             if let Some(&cycle_node) = scc.first() {
-                let mut tr = reconstruct_trace(cycle_node, state_display, parent, transitions);
-                let cycle_desc: Vec<String> = scc
+                let mut tr = reconstruct_trace(start_id, state_display, parent, transitions);
+                extend_trace_with_not_q_path(
+                    &mut tr,
+                    start_id,
+                    cycle_node,
+                    &not_q_parent,
+                    state_display,
+                    transitions,
+                );
+                let cycle_walk =
+                    build_scc_closed_walk(cycle_node, &scc, &scc_set, &internal_transitions, adj);
+                let cycle_desc: Vec<String> = cycle_walk
                     .iter()
                     .map(|&s| format!("{{ {} }}", state_display[s]))
                     .collect();
@@ -666,6 +715,143 @@ fn check_eventually_from(
     }
 
     Ok(None)
+}
+
+fn extend_trace_with_not_q_path(
+    tr: &mut Vec<String>,
+    start_id: usize,
+    target_id: usize,
+    not_q_parent: &BTreeMap<usize, (usize, usize)>,
+    state_display: &[String],
+    transitions: &[GuardedTransition],
+) {
+    if start_id == target_id {
+        return;
+    }
+    let mut seg = Vec::new();
+    let mut curr = target_id;
+    let mut guard = 0usize;
+    while curr != start_id {
+        guard += 1;
+        if guard > not_q_parent.len() + 1 {
+            break;
+        }
+        let Some(&(prev, br_idx)) = not_q_parent.get(&curr) else {
+            break;
+        };
+        seg.push((curr, br_idx));
+        curr = prev;
+    }
+    seg.reverse();
+    let base_depth = tr.len().saturating_sub(1);
+    for (offset, (nid, br_idx)) in seg.into_iter().enumerate() {
+        let guard_str = format_expr_concise(&transitions[br_idx].guard);
+        tr.push(format!(
+            "Step {} [Guard #{} {}] -> {{ {} }}",
+            base_depth + offset + 1,
+            br_idx + 1,
+            guard_str,
+            state_display[nid]
+        ));
+    }
+}
+
+fn shortest_scc_edge_path(
+    start: usize,
+    target: usize,
+    require_nonempty: bool,
+    scc_set: &BTreeSet<usize>,
+    adj: &[Vec<(usize, usize)>],
+) -> Option<Vec<usize>> {
+    if !require_nonempty && start == target {
+        return Some(Vec::new());
+    }
+    let mut q = VecDeque::new();
+    let mut prev: BTreeMap<usize, usize> = BTreeMap::new();
+    for &(_, v) in &adj[start] {
+        if !scc_set.contains(&v) {
+            continue;
+        }
+        if v == target {
+            return Some(vec![target]);
+        }
+        if let std::collections::btree_map::Entry::Vacant(e) = prev.entry(v) {
+            e.insert(start);
+            q.push_back(v);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        for &(_, v) in &adj[u] {
+            if !scc_set.contains(&v) {
+                continue;
+            }
+            if v == target {
+                let mut path = vec![target];
+                let mut cur = u;
+                while cur != start {
+                    path.push(cur);
+                    cur = prev[&cur];
+                }
+                path.reverse();
+                return Some(path);
+            }
+            if v != start {
+                if let std::collections::btree_map::Entry::Vacant(e) = prev.entry(v) {
+                    e.insert(u);
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_scc_closed_walk(
+    cycle_node: usize,
+    scc: &[usize],
+    scc_set: &BTreeSet<usize>,
+    internal_transitions: &BTreeSet<usize>,
+    adj: &[Vec<(usize, usize)>],
+) -> Vec<usize> {
+    let mut walk = vec![cycle_node];
+    let mut curr = cycle_node;
+    let mut covered_trs = BTreeSet::new();
+
+    // Visit one internal SCC edge per uncovered branch index so the closed walk witnesses all fair cycle actions.
+    for &t_idx in internal_transitions {
+        if covered_trs.contains(&t_idx) {
+            continue;
+        }
+        let mut chosen_edge = None;
+        for &u in scc {
+            for &(br, v) in &adj[u] {
+                if br == t_idx && scc_set.contains(&v) {
+                    chosen_edge = Some((u, v));
+                    break;
+                }
+            }
+            if chosen_edge.is_some() {
+                break;
+            }
+        }
+        if let Some((u, v)) = chosen_edge {
+            if let Some(to_u) = shortest_scc_edge_path(curr, u, false, scc_set, adj) {
+                walk.extend(to_u);
+                walk.push(v);
+                curr = v;
+                covered_trs.insert(t_idx);
+            }
+        }
+    }
+
+    let need_nonempty = walk.len() == 1 || curr != cycle_node;
+    if let Some(back) = shortest_scc_edge_path(curr, cycle_node, need_nonempty, scc_set, adj) {
+        walk.extend(back);
+    }
+    if walk.len() == 1 {
+        walk.push(cycle_node);
+    }
+    walk
 }
 
 fn tarjan_sccs(nodes: &BTreeSet<usize>, adj: &[Vec<(usize, usize)>]) -> Vec<Vec<usize>> {
@@ -773,7 +959,10 @@ pub fn emit_symbolic_bmc_smt2(
     }
 
     let mut lines = vec![
-        format!(";; Symbolic Bounded Model Checking (BMC) for system `{}` (depth k = {})", sys.name, k),
+        format!(
+            ";; Symbolic Bounded Model Checking (BMC) for system `{}` (depth k = {})",
+            sys.name, k
+        ),
         "(set-logic ALL)".to_string(),
     ];
 
@@ -785,7 +974,10 @@ pub fn emit_symbolic_bmc_smt2(
                 TypeExpr::Named(n) if n == "Bool" || n == "Boolean" => "Bool",
                 _ => return None,
             };
-            lines.push(format!("(declare-const {}__{} {})", st.name, step, smt_sort));
+            lines.push(format!(
+                "(declare-const {}__{} {})",
+                st.name, step, smt_sort
+            ));
         }
     }
 
@@ -836,7 +1028,13 @@ pub fn emit_symbolic_bmc_smt2(
             let not_bb = format!("(not (or {}))", guards_smt.join(" "));
             let mut stutter = vec![not_bb];
             for st in &sys.states {
-                stutter.push(format!("(= {}__{} {}__{})", st.name, step + 1, st.name, step));
+                stutter.push(format!(
+                    "(= {}__{} {}__{})",
+                    st.name,
+                    step + 1,
+                    st.name,
+                    step
+                ));
             }
             disjuncts.push(format!("(and {})", stutter.join(" ")));
         }
@@ -856,10 +1054,7 @@ pub fn emit_symbolic_bmc_smt2(
             all_step_invs.push(inv_smt);
         }
     }
-    lines.push(format!(
-        "(assert (not (and {})))",
-        all_step_invs.join(" ")
-    ));
+    lines.push(format!("(assert (not (and {})))", all_step_invs.join(" ")));
     lines.push("(check-sat)".to_string());
 
     Some(lines.join("\n") + "\n")
@@ -916,7 +1111,8 @@ pub fn symbolic_bmc_unencodable(
         .iter()
         .filter_map(|item| match item {
             Item::System(sys)
-                if !sys.invariants.is_empty() && emit_symbolic_bmc_smt2(sys, ontology, k).is_none() =>
+                if !sys.invariants.is_empty()
+                    && emit_symbolic_bmc_smt2(sys, ontology, k).is_none() =>
             {
                 Some(sys.name.clone())
             }
@@ -1039,6 +1235,70 @@ mod tests {
             for j in i + 1..keys.len() {
                 assert_ne!(keys[i], keys[j], "states {i} and {j} collide");
             }
+        }
+    }
+
+    #[test]
+    fn truncated_liveness_is_not_verified_and_skipped_reason_set_on_early_abort() {
+        let trunc_src = r#"
+system Counter {
+  state x: Int = 0
+  temporal NeverReached: eventually(x == 50)
+  terminal x == 100
+  transition x < 100 -> x := x + 1
+}
+"#;
+        let reps = crate::model_check_source(trunc_src, 5).unwrap();
+        assert_eq!(reps.len(), 1);
+        assert!(!reps[0].complete);
+        assert_eq!(reps[0].temporal_results.len(), 1);
+        assert!(
+            !reps[0].temporal_results[0].verified,
+            "truncated liveness check must not set verified = true"
+        );
+        assert_eq!(reps[0].temporal_skipped_reason, None);
+
+        let inv_abort_src = r#"
+system AbortInv {
+  state x: Int = 0
+  invariant AlwaysZero: x == 0
+  temporal Live: eventually(x == 2)
+  transition x < 2 -> x := x + 1
+}
+"#;
+        let reps2 = crate::model_check_source(inv_abort_src, 100).unwrap();
+        assert_eq!(reps2.len(), 1);
+        assert!(reps2[0].temporal_results.is_empty());
+        assert!(
+            reps2[0].temporal_skipped_reason.is_some(),
+            "early exit before LTL must record temporal_skipped_reason"
+        );
+    }
+
+    #[test]
+    fn lasso_cycle_walk_follows_genuine_directed_edges_and_closes() {
+        let adj = vec![vec![(0, 1)], vec![(0, 2)], vec![(0, 1)]];
+        let scc = vec![2usize, 1usize];
+        let scc_set: BTreeSet<usize> = scc.iter().copied().collect();
+        let mut internal_trs = BTreeSet::new();
+        internal_trs.insert(0);
+        let walk = build_scc_closed_walk(2, &scc, &scc_set, &internal_trs, &adj);
+        assert!(
+            walk.len() >= 3,
+            "walk should traverse 2 -> 1 -> 2: {:?}",
+            walk
+        );
+        assert_eq!(walk.first(), Some(&2));
+        assert_eq!(walk.last(), Some(&2));
+        for pair in walk.windows(2) {
+            let (u, v) = (pair[0], pair[1]);
+            assert!(
+                adj[u].iter().any(|&(_, nxt)| nxt == v),
+                "missing edge {} -> {} in walk {:?}",
+                u,
+                v,
+                walk
+            );
         }
     }
 }

@@ -91,19 +91,30 @@ impl std::fmt::Display for OutOfFragment {
             OutOfFragment::UnsupportedCommand(c) => write!(f, "unsupported command `{}`", c),
             OutOfFragment::UnsupportedSort(s) => write!(f, "unsupported sort `{}`", s),
             OutOfFragment::FunctionReturnsEntity(n) => {
-                write!(f, "function `{}` returns Entity (unbounded Herbrand universe)", n)
+                write!(
+                    f,
+                    "function `{}` returns Entity (unbounded Herbrand universe)",
+                    n
+                )
             }
             OutOfFragment::FunctionNonEntityArg(n) => {
-                write!(f, "uninterpreted function `{}` has non-Entity argument sort", n)
+                write!(
+                    f,
+                    "uninterpreted function `{}` has non-Entity argument sort",
+                    n
+                )
             }
             OutOfFragment::QuantifierNotForallEntity(q) => {
                 write!(f, "quantifier `{}` outside forall-Entity fragment", q)
             }
             OutOfFragment::NonlinearMultiplication => {
-                write!(f, "nonlinear multiplication (neither operand is an Int constant)")
+                write!(
+                    f,
+                    "nonlinear multiplication (neither operand is an Int constant)"
+                )
             }
             OutOfFragment::NonConstantDivMod => {
-                write!(f, "div/mod by non-constant or non-positive divisor")
+                write!(f, "div/mod by non-constant, zero, or i128::MIN divisor")
             }
             OutOfFragment::UnknownSymbol(s) => write!(f, "unknown symbol `{}`", s),
             OutOfFragment::TypeMismatch(m) => write!(f, "type mismatch: {}", m),
@@ -181,8 +192,9 @@ pub fn instantiate_entity_quantifiers(smt2_input: &str) -> Result<String, OutOfF
                 if sort_name != "Int" {
                     return Err(OutOfFragment::UnsupportedSort(sort_name.clone()));
                 }
-                let k = eval_const_int(val_expr, &scope.defined_ints)
-                    .ok_or_else(|| OutOfFragment::UnsupportedTerm("define-const non-literal".into()))?;
+                let k = eval_const_int(val_expr, &scope.defined_ints).ok_or_else(|| {
+                    OutOfFragment::UnsupportedTerm("define-const non-literal".into())
+                })?;
                 scope.consts.insert(name.clone(), SmtSort::Int);
                 scope.defined_ints.insert(name.clone(), k);
             }
@@ -240,12 +252,7 @@ pub fn instantiate_entity_quantifiers(smt2_input: &str) -> Result<String, OutOfF
                     return Err(OutOfFragment::UnsupportedCommand("assert".into()));
                 }
                 let mut has_q = false;
-                let sort = check_term(
-                    &items[1],
-                    &scope,
-                    &BTreeMap::new(),
-                    &mut has_q,
-                )?;
+                let sort = check_term(&items[1], &scope, &BTreeMap::new(), &mut has_q)?;
                 if sort != SmtSort::Bool {
                     return Err(OutOfFragment::TypeMismatch("assert expects Bool".into()));
                 }
@@ -325,8 +332,7 @@ pub fn instantiate_entity_quantifiers(smt2_input: &str) -> Result<String, OutOfF
                         }
                     }
                 }
-                let expanded =
-                    expand_quantifiers(&items[1], &active_entities, &BTreeMap::new());
+                let expanded = expand_quantifiers(&items[1], &active_entities, &BTreeMap::new());
                 out_lines.push(format!("(assert {})", render_sexpr(&expanded)));
             }
             _ => {
@@ -430,10 +436,7 @@ fn check_term(
                     let l = check_term(&items[1], scope, locals, has_quantifier)?;
                     let r = check_term(&items[2], scope, locals, has_quantifier)?;
                     if l != SmtSort::Int || r != SmtSort::Int {
-                        return Err(OutOfFragment::TypeMismatch(format!(
-                            "{} expects Int",
-                            head
-                        )));
+                        return Err(OutOfFragment::TypeMismatch(format!("{} expects Int", head)));
                     }
                     Ok(SmtSort::Bool)
                 }
@@ -488,7 +491,7 @@ fn check_term(
                         return Err(OutOfFragment::TypeMismatch("div/mod expects Int".into()));
                     }
                     match is_const_int(&items[2], scope, locals) {
-                        Some(d) if d > 0 => Ok(SmtSort::Int),
+                        Some(d) if d != 0 => Ok(SmtSort::Int),
                         _ => Err(OutOfFragment::NonConstantDivMod),
                     }
                 }
@@ -530,13 +533,19 @@ fn check_term(
                 }
                 "forall" => {
                     if items.len() != 3 {
-                        return Err(OutOfFragment::QuantifierNotForallEntity("forall arity".into()));
+                        return Err(OutOfFragment::QuantifierNotForallEntity(
+                            "forall arity".into(),
+                        ));
                     }
                     let SExpr::List(binders) = &items[1] else {
-                        return Err(OutOfFragment::QuantifierNotForallEntity("forall binders".into()));
+                        return Err(OutOfFragment::QuantifierNotForallEntity(
+                            "forall binders".into(),
+                        ));
                     };
                     if binders.is_empty() {
-                        return Err(OutOfFragment::QuantifierNotForallEntity("empty forall".into()));
+                        return Err(OutOfFragment::QuantifierNotForallEntity(
+                            "empty forall".into(),
+                        ));
                     }
                     let mut next_locals = locals.clone();
                     for b in binders {
@@ -560,7 +569,9 @@ fn check_term(
                     *has_quantifier = true;
                     let body_sort = check_term(&items[2], scope, &next_locals, has_quantifier)?;
                     if body_sort != SmtSort::Bool {
-                        return Err(OutOfFragment::TypeMismatch("forall body must be Bool".into()));
+                        return Err(OutOfFragment::TypeMismatch(
+                            "forall body must be Bool".into(),
+                        ));
                     }
                     Ok(SmtSort::Bool)
                 }
@@ -635,7 +646,14 @@ fn expand_quantifiers(
                             })
                             .collect();
                         let mut conjuncts = Vec::new();
-                        instantiate_cartesian(&vars, 0, entity_consts, subst, &items[2], &mut conjuncts);
+                        instantiate_cartesian(
+                            &vars,
+                            0,
+                            entity_consts,
+                            subst,
+                            &items[2],
+                            &mut conjuncts,
+                        );
                         return match conjuncts.len() {
                             0 => SExpr::Atom("true".into()),
                             1 => conjuncts.into_iter().next().unwrap(),
@@ -856,24 +874,25 @@ enum Formula {
 }
 
 impl Formula {
-    fn not(f: Formula) -> Formula {
+    fn try_not(f: Formula) -> Option<Formula> {
         match f {
-            Formula::True => Formula::False,
-            Formula::False => Formula::True,
-            Formula::BoolVar(v, pol) => Formula::BoolVar(v, !pol),
-            Formula::Not(inner) => *inner,
+            Formula::True => Some(Formula::False),
+            Formula::False => Some(Formula::True),
+            Formula::BoolVar(v, pol) => Some(Formula::BoolVar(v, !pol)),
+            Formula::Not(inner) => Some(*inner),
             Formula::Leq(c) => {
                 // !(sum a_i x_i <= rhs)  <=>  sum (-a_i) x_i <= -rhs - 1
                 let mut neg_coeffs = BTreeMap::new();
                 for (&v, &a) in &c.coeffs {
-                    neg_coeffs.insert(v, -a);
+                    neg_coeffs.insert(v, a.checked_neg()?);
                 }
-                Formula::Leq(LeqConstraint {
+                let rhs = c.rhs.checked_neg()?.checked_sub(1)?;
+                Some(Formula::Leq(LeqConstraint {
                     coeffs: neg_coeffs,
-                    rhs: -c.rhs - 1,
-                })
+                    rhs,
+                }))
             }
-            other => Formula::Not(Box::new(other)),
+            other => Some(Formula::Not(Box::new(other))),
         }
     }
 
@@ -919,15 +938,15 @@ impl Formula {
         }
     }
 
-    fn implies(a: Formula, b: Formula) -> Formula {
-        Formula::or(vec![Formula::not(a), b])
+    fn try_implies(a: Formula, b: Formula) -> Option<Formula> {
+        Some(Formula::or(vec![Formula::try_not(a)?, b]))
     }
 
-    fn iff(a: Formula, b: Formula) -> Formula {
-        Formula::and(vec![
-            Formula::implies(a.clone(), b.clone()),
-            Formula::implies(b, a),
-        ])
+    fn try_iff(a: Formula, b: Formula) -> Option<Formula> {
+        Some(Formula::and(vec![
+            Formula::try_implies(a.clone(), b.clone())?,
+            Formula::try_implies(b, a)?,
+        ]))
     }
 }
 
@@ -1114,7 +1133,7 @@ impl<'a> LoweringCtx<'a> {
                         let LoweredTerm::Bool(f) = self.lower_term(&items[1], locals)? else {
                             return None;
                         };
-                        Some(LoweredTerm::Bool(Formula::not(f)))
+                        Some(LoweredTerm::Bool(Formula::try_not(f)?))
                     }
                     "and" => {
                         let mut fs = Vec::with_capacity(items.len() - 1);
@@ -1146,7 +1165,7 @@ impl<'a> LoweringCtx<'a> {
                         }
                         let mut acc = fs.pop()?;
                         while let Some(prev) = fs.pop() {
-                            acc = Formula::implies(prev, acc);
+                            acc = Formula::try_implies(prev, acc)?;
                         }
                         Some(LoweredTerm::Bool(acc))
                     }
@@ -1155,7 +1174,7 @@ impl<'a> LoweringCtx<'a> {
                         let r = self.lower_term(&items[2], locals)?;
                         let eq_f = match (l, r) {
                             (LoweredTerm::Bool(fb1), LoweredTerm::Bool(fb2)) => {
-                                Formula::iff(fb1, fb2)
+                                Formula::try_iff(fb1, fb2)?
                             }
                             (LoweredTerm::Int(le1), LoweredTerm::Int(le2)) => {
                                 self.make_eq_int(&le1, &le2)?
@@ -1165,7 +1184,7 @@ impl<'a> LoweringCtx<'a> {
                         let res = if head == "=" {
                             eq_f
                         } else {
-                            Formula::not(eq_f)
+                            Formula::try_not(eq_f)?
                         };
                         Some(LoweredTerm::Bool(res))
                     }
@@ -1202,8 +1221,7 @@ impl<'a> LoweringCtx<'a> {
                             };
                             Some(LoweredTerm::Int(le.neg()?))
                         } else {
-                            let LoweredTerm::Int(mut acc) =
-                                self.lower_term(&items[1], locals)?
+                            let LoweredTerm::Int(mut acc) = self.lower_term(&items[1], locals)?
                             else {
                                 return None;
                             };
@@ -1258,9 +1276,9 @@ impl<'a> LoweringCtx<'a> {
                         let eq_neg = self.make_eq_int(&ve, &neg_e)?;
                         self.side_constraints.push(f_nonneg);
                         self.side_constraints
-                            .push(Formula::implies(cond_pos, eq_pos));
+                            .push(Formula::try_implies(cond_pos, eq_pos)?);
                         self.side_constraints
-                            .push(Formula::implies(cond_neg, eq_neg));
+                            .push(Formula::try_implies(cond_neg, eq_neg)?);
                         Some(LoweredTerm::Int(ve))
                     }
                     "div" | "mod" => {
@@ -1270,31 +1288,36 @@ impl<'a> LoweringCtx<'a> {
                         let LoweredTerm::Int(d_expr) = self.lower_term(&items[2], locals)? else {
                             return None;
                         };
-                        if !d_expr.coeffs.is_empty() || d_expr.constant <= 0 {
+                        if !d_expr.coeffs.is_empty()
+                            || d_expr.constant == 0
+                            || d_expr.constant == i128::MIN
+                        {
                             return None;
                         }
                         let d = d_expr.constant;
                         if e.coeffs.is_empty() {
                             let val = if head == "div" {
-                                e.constant.div_euclid(d)
+                                e.constant.checked_div_euclid(d)?
                             } else {
-                                e.constant.rem_euclid(d)
+                                e.constant.checked_rem_euclid(d)?
                             };
                             return Some(LoweredTerm::Int(LinExpr::from_const(val)));
                         }
                         let (q, r) = if let Some(&pair) = self.divmod_cache.get(&(e.clone(), d)) {
                             pair
                         } else {
+                            let d_abs_minus_1 = d.checked_abs()?.checked_sub(1)?;
                             let q = self.fresh_int_var("div_q");
                             let r = self.fresh_int_var("mod_r");
                             self.divmod_cache.insert((e.clone(), d), (q, r));
                             let qe = LinExpr::from_var(q);
                             let re = LinExpr::from_var(r);
-                            // e == d * q + r
+                            // e == d * q + r, 0 <= r <= |d| - 1
                             let dq_plus_r = qe.scale(d)?.add(&re)?;
                             let eq_divmod = self.make_eq_int(&e, &dq_plus_r)?;
                             let r_ge_0 = self.make_leq(&LinExpr::from_const(0), &re)?;
-                            let r_le_d1 = self.make_leq(&re, &LinExpr::from_const(d - 1))?;
+                            let r_le_d1 =
+                                self.make_leq(&re, &LinExpr::from_const(d_abs_minus_1))?;
                             self.side_constraints.push(eq_divmod);
                             self.side_constraints.push(r_ge_0);
                             self.side_constraints.push(r_le_d1);
@@ -1315,8 +1338,8 @@ impl<'a> LoweringCtx<'a> {
                         match (t_branch, e_branch) {
                             (LoweredTerm::Bool(tb), LoweredTerm::Bool(eb)) => {
                                 Some(LoweredTerm::Bool(Formula::and(vec![
-                                    Formula::implies(cond.clone(), tb),
-                                    Formula::implies(Formula::not(cond), eb),
+                                    Formula::try_implies(cond.clone(), tb)?,
+                                    Formula::try_implies(Formula::try_not(cond)?, eb)?,
                                 ])))
                             }
                             (LoweredTerm::Int(ti), LoweredTerm::Int(ei)) => {
@@ -1333,9 +1356,9 @@ impl<'a> LoweringCtx<'a> {
                                 let eq_t = self.make_eq_int(&ve, &ti)?;
                                 let eq_e = self.make_eq_int(&ve, &ei)?;
                                 self.side_constraints
-                                    .push(Formula::implies(cond.clone(), eq_t));
+                                    .push(Formula::try_implies(cond.clone(), eq_t)?);
                                 self.side_constraints
-                                    .push(Formula::implies(Formula::not(cond), eq_e));
+                                    .push(Formula::try_implies(Formula::try_not(cond)?, eq_e)?);
                                 Some(LoweredTerm::Int(ve))
                             }
                             _ => None,
@@ -1394,8 +1417,7 @@ impl<'a> LoweringCtx<'a> {
                         };
                         // Add Ackermann congruence axioms against previous applications of `other`
                         // whenever arguments are not provably distinct constants.
-                        let prev_entries =
-                            self.uf_apps.get(other).cloned().unwrap_or_default();
+                        let prev_entries = self.uf_apps.get(other).cloned().unwrap_or_default();
                         for (prev_args, prev_term) in prev_entries {
                             let mut definitely_distinct = false;
                             let mut arg_eqs = Vec::with_capacity(arg_exprs.len());
@@ -1413,7 +1435,7 @@ impl<'a> LoweringCtx<'a> {
                                 let premise = Formula::and(arg_eqs);
                                 let concl = match (&fresh_term, &prev_term) {
                                     (LoweredTerm::Bool(b1), LoweredTerm::Bool(b2)) => {
-                                        Formula::iff(b1.clone(), b2.clone())
+                                        Formula::try_iff(b1.clone(), b2.clone())?
                                     }
                                     (LoweredTerm::Int(i1), LoweredTerm::Int(i2)) => {
                                         self.make_eq_int(i1, i2)?
@@ -1421,7 +1443,7 @@ impl<'a> LoweringCtx<'a> {
                                     _ => return None,
                                 };
                                 self.side_constraints
-                                    .push(Formula::implies(premise, concl));
+                                    .push(Formula::try_implies(premise, concl)?);
                             }
                         }
                         self.uf_apps
@@ -1579,11 +1601,7 @@ fn ceil_div_i128(num: i128, den: i128) -> i128 {
 
 /// Solves a conjunction of `LeqConstraint`s over `num_vars` integer variables (`0..num_vars`),
 /// returning an exact integer assignment `Vec<i128>` when satisfiable.
-fn solve_qf_lia(
-    constraints: &[LeqConstraint],
-    num_vars: usize,
-    steps: &mut usize,
-) -> LiaResult {
+fn solve_qf_lia(constraints: &[LeqConstraint], num_vars: usize, steps: &mut usize) -> LiaResult {
     solve_qf_lia_inner(constraints, num_vars, steps, 0)
 }
 
@@ -1710,8 +1728,7 @@ fn solve_qf_lia_inner(
             }
         }
         if let Some((eq_v, eq_a, eq_rest, eq_rhs)) = found_eq {
-            let Some(next_active) =
-                substitute_linear_eq(&active, eq_v, eq_a, &eq_rest, eq_rhs)
+            let Some(next_active) = substitute_linear_eq(&active, eq_v, eq_a, &eq_rest, eq_rhs)
             else {
                 return LiaResult::Unknown;
             };
@@ -1769,15 +1786,15 @@ fn solve_qf_lia_inner(
                     }
                 }
             }
-            let exact = max_pos_coeff == 1 || max_neg_coeff == 1 || pos_count == 0 || neg_count == 0;
+            let exact =
+                max_pos_coeff == 1 || max_neg_coeff == 1 || pos_count == 0 || neg_count == 0;
             let prod = pos_count.saturating_mul(neg_count);
             let min_max_coeff = max_pos_coeff.min(max_neg_coeff);
             match best_var {
                 None => best_var = Some((v, exact, prod, min_max_coeff)),
                 Some((_, best_exact, best_prod, best_coeff)) => {
                     if (exact && !best_exact)
-                        || (exact == best_exact
-                            && (prod, min_max_coeff) < (best_prod, best_coeff))
+                        || (exact == best_exact && (prod, min_max_coeff) < (best_prod, best_coeff))
                     {
                         best_var = Some((v, exact, prod, min_max_coeff));
                     }
@@ -1996,28 +2013,29 @@ fn solve_omega_splinters(
         return LiaResult::Unknown;
     }
 
-    let make_eq_splinter = |coeffs: BTreeMap<usize, i128>, rhs: i128| -> Option<[LeqConstraint; 2]> {
-        let neg_rhs = rhs.checked_neg()?;
-        let c1 = match normalize_leq_zero(&LinExpr {
-            coeffs: coeffs.clone(),
-            constant: neg_rhs,
-        })? {
-            NormLeq::Constraint(c) => c,
-            _ => return None,
+    let make_eq_splinter =
+        |coeffs: BTreeMap<usize, i128>, rhs: i128| -> Option<[LeqConstraint; 2]> {
+            let neg_rhs = rhs.checked_neg()?;
+            let c1 = match normalize_leq_zero(&LinExpr {
+                coeffs: coeffs.clone(),
+                constant: neg_rhs,
+            })? {
+                NormLeq::Constraint(c) => c,
+                _ => return None,
+            };
+            let mut neg_coeffs = BTreeMap::new();
+            for (&u, &c) in &coeffs {
+                neg_coeffs.insert(u, c.checked_neg()?);
+            }
+            let c2 = match normalize_leq_zero(&LinExpr {
+                coeffs: neg_coeffs,
+                constant: rhs,
+            })? {
+                NormLeq::Constraint(c) => c,
+                _ => return None,
+            };
+            Some([c1, c2])
         };
-        let mut neg_coeffs = BTreeMap::new();
-        for (&u, &c) in &coeffs {
-            neg_coeffs.insert(u, c.checked_neg()?);
-        }
-        let c2 = match normalize_leq_zero(&LinExpr {
-            coeffs: neg_coeffs,
-            constant: rhs,
-        })? {
-            NormLeq::Constraint(c) => c,
-            _ => return None,
-        };
-        Some([c1, c2])
-    };
 
     if max_a_l <= max_a_u {
         for (a_l, rest_l, rhs_l) in lower {
@@ -2214,7 +2232,10 @@ fn eval_partial(
                     return TruthVal::True;
                 }
                 if act.coeffs.len() == c.coeffs.len()
-                    && act.coeffs.iter().all(|(k, v)| c.coeffs.get(k) == Some(&-*v))
+                    && act
+                        .coeffs
+                        .iter()
+                        .all(|(k, v)| c.coeffs.get(k) == Some(&-*v))
                     && act.rhs < -c.rhs
                 {
                     return TruthVal::False;
@@ -2311,7 +2332,14 @@ fn dpll_solve(
                     }
                 }
                 Formula::Not(inner) => {
-                    pending.push(negate_nnf(*inner));
+                    let Some(neg) = try_negate_nnf(*inner) else {
+                        for b in assigned_bools {
+                            bool_model.remove(&b);
+                        }
+                        lia_constraints.truncate(base_lia_len);
+                        return SolveOutcome::Unknown;
+                    };
+                    pending.push(neg);
                 }
                 Formula::And(items) => {
                     for it in items.into_iter().rev() {
@@ -2420,11 +2448,7 @@ fn dpll_solve(
 
     let mut saw_unknown = false;
     for branch in choices {
-        let mut next_goals: Vec<Formula> = disjunctions
-            .iter()
-            .cloned()
-            .map(Formula::Or)
-            .collect();
+        let mut next_goals: Vec<Formula> = disjunctions.iter().cloned().map(Formula::Or).collect();
         next_goals.push(branch);
         match dpll_solve(next_goals, bool_model, lia_constraints, num_int_vars, steps) {
             SolveOutcome::Sat {
@@ -2458,15 +2482,21 @@ fn dpll_solve(
     }
 }
 
-fn negate_nnf(f: Formula) -> Formula {
+fn try_negate_nnf(f: Formula) -> Option<Formula> {
     match f {
-        Formula::True => Formula::False,
-        Formula::False => Formula::True,
-        Formula::BoolVar(v, pol) => Formula::BoolVar(v, !pol),
-        Formula::Not(inner) => *inner,
-        Formula::Leq(c) => Formula::not(Formula::Leq(c)),
-        Formula::And(items) => Formula::Or(items.into_iter().map(negate_nnf).collect()),
-        Formula::Or(items) => Formula::And(items.into_iter().map(negate_nnf).collect()),
+        Formula::True => Some(Formula::False),
+        Formula::False => Some(Formula::True),
+        Formula::BoolVar(v, pol) => Some(Formula::BoolVar(v, !pol)),
+        Formula::Not(inner) => Some(*inner),
+        Formula::Leq(c) => Formula::try_not(Formula::Leq(c)),
+        Formula::And(items) => {
+            let out: Option<Vec<Formula>> = items.into_iter().map(try_negate_nnf).collect();
+            Some(Formula::Or(out?))
+        }
+        Formula::Or(items) => {
+            let out: Option<Vec<Formula>> = items.into_iter().map(try_negate_nnf).collect();
+            Some(Formula::And(out?))
+        }
     }
 }
 
@@ -2831,8 +2861,7 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, crate::ast::Item::Axiom(_)));
             if has_axioms {
-                let ont_smt2 =
-                    emit_ontology_consistency_smt2(&session.program, &session.ontology);
+                let ont_smt2 = emit_ontology_consistency_smt2(&session.program, &session.ontology);
                 let qf = instantiate_entity_quantifiers(&ont_smt2).unwrap_or_else(|e| {
                     panic!(
                         "{}: ontology consistency script rejected by fragment checker: {}",
@@ -2994,10 +3023,7 @@ mod tests {
                 .unwrap();
         let session = CompilationSession::from_source(&src).unwrap();
         let obs = generate_obligations(&session.program, &session.ontology);
-        let trip_ob = obs
-            .iter()
-            .find(|o| o.fn_name == "high_temp_trip")
-            .unwrap();
+        let trip_ob = obs.iter().find(|o| o.fn_name == "high_temp_trip").unwrap();
         let script = trip_ob.smt2_script.as_ref().unwrap();
         let bil_res = run_bil_smt(script);
         assert_eq!(bil_res.verdict, Verdict::Consistent);
@@ -3144,7 +3170,11 @@ mod tests {
                 "outside fragment must return Unknown, never a guess: {:?}",
                 res
             );
-            assert!(res.detail.contains("outside bil-smt fragment"), "{}", res.detail);
+            assert!(
+                res.detail.contains("outside bil-smt fragment"),
+                "{}",
+                res.detail
+            );
         }
 
         // Valid fragment script now decides SAT / UNSAT in 8.1.3
@@ -3168,7 +3198,11 @@ mod tests {
         let has_z3 = find_solver_binary("z3").is_some();
 
         let mut sources: Vec<(String, String)> = Vec::new();
-        for dir in ["examples", "examples/domains", "examples/domains/seeded_bugs"] {
+        for dir in [
+            "examples",
+            "examples/domains",
+            "examples/domains/seeded_bugs",
+        ] {
             let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
                 .unwrap()
                 .map(|e| e.unwrap().path())
@@ -3402,8 +3436,7 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, crate::ast::Item::Axiom(_)));
             if has_axioms || !session.ontology.concepts.is_empty() {
-                let ont_smt2 =
-                    emit_ontology_consistency_smt2(&session.program, &session.ontology);
+                let ont_smt2 = emit_ontology_consistency_smt2(&session.program, &session.ontology);
                 all_queries.push((format!("{}::ontology_consistency", label), ont_smt2));
             }
 
@@ -3414,10 +3447,8 @@ mod tests {
                     if c1 != c2 {
                         let sub_smt2 =
                             emit_subsumption_smt2(&session.program, &session.ontology, c1, c2);
-                        all_queries.push((
-                            format!("{}::subsumption({}<:{})", label, c1, c2),
-                            sub_smt2,
-                        ));
+                        all_queries
+                            .push((format!("{}::subsumption({}<:{})", label, c1, c2), sub_smt2));
                     }
                 }
             }
@@ -3470,17 +3501,14 @@ mod tests {
                         .iter()
                         .all(|sc| instantiate_entity_quantifiers(sc).is_ok())
                 {
-                    let (_, bil_verdicts) = run_smt_incremental_batch_with_prover(
-                        Prover::BilSmt,
-                        header,
-                        &refutations,
-                    )
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "{}::{}: expected bil-smt incremental batch to succeed",
-                            label, fn_name
-                        )
-                    });
+                    let (_, bil_verdicts) =
+                        run_smt_incremental_batch_with_prover(Prover::BilSmt, header, &refutations)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{}::{}: expected bil-smt incremental batch to succeed",
+                                    label, fn_name
+                                )
+                            });
                     for (sc, inc_v) in scripts.iter().zip(&bil_verdicts) {
                         let single_v = run_bil_smt(sc).verdict;
                         assert_eq!(
@@ -3497,9 +3525,7 @@ mod tests {
             for item in &session.program.items {
                 if let crate::ast::Item::System(sys) = item {
                     for k in 1..=6 {
-                        if let Some(bmc_smt2) =
-                            emit_symbolic_bmc_smt2(sys, &session.ontology, k)
-                        {
+                        if let Some(bmc_smt2) = emit_symbolic_bmc_smt2(sys, &session.ontology, k) {
                             all_queries.push((
                                 format!("{}::bmc::{} (k={})", label, sys.name, k),
                                 bmc_smt2,
@@ -3602,5 +3628,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn negative_constant_div_mod_and_extreme_negation_fail_closed() {
+        let neg_divmod = r#"
+(declare-const x Int)
+(assert (not (and
+  (= (div 7 (- 3)) (- 2))
+  (= (mod 7 (- 3)) 1)
+  (= (div (- 7) (- 3)) 3)
+  (= (mod (- 7) (- 3)) 2)
+  (= x (+ (* (- 3) (div x (- 3))) (mod x (- 3))))
+  (<= 0 (mod x (- 3)))
+  (<= (mod x (- 3)) 2)
+)))
+(check-sat)
+"#;
+        let res = run_bil_smt(neg_divmod);
+        assert_eq!(res.verdict, Verdict::Inconsistent, "{:?}", res);
+
+        // Extreme i128::MIN boundary in `not (x <= -170141183460469231731687303715884105728)`
+        // must fail closed to Verdict::Unknown instead of panicking on overflow.
+        let min_neg = r#"
+(declare-const x Int)
+(assert (not (<= x (- 170141183460469231731687303715884105728))))
+(check-sat)
+"#;
+        let res_min = run_bil_smt(min_neg);
+        assert_eq!(res_min.verdict, Verdict::Unknown, "{:?}", res_min);
+
+        let min_div = r#"
+(declare-const x Int)
+(assert (= (div x (- 170141183460469231731687303715884105728)) 0))
+(check-sat)
+"#;
+        let res_div = run_bil_smt(min_div);
+        assert_eq!(res_div.verdict, Verdict::Unknown, "{:?}", res_div);
+
+        let mut coeffs = BTreeMap::new();
+        coeffs.insert(0usize, i128::MIN);
+        assert!(Formula::try_not(Formula::Leq(LeqConstraint { coeffs, rhs: 0 })).is_none());
+        assert!(Formula::try_not(Formula::Leq(LeqConstraint {
+            coeffs: BTreeMap::new(),
+            rhs: i128::MIN,
+        }))
+        .is_none());
     }
 }
