@@ -1,12 +1,14 @@
 ---
-status: IN PROGRESS — Stage A (Phases 1–2) complete and pushed; ready for Stage B (Phases 3–5)
-next: `git pull && RUST_MIN_STACK=8388608 cargo test --all-targets`
+status: IN PROGRESS — Stage A (Phases 1–2) pushed on `fix/remediation-stage-a`; reconcile with `origin/main` (`af2f157`) then run Stage B (Phases 3–5)
+next: `git fetch origin && git checkout fix/remediation-stage-a`
 depends: [bil-formal-research]
 ---
 
 # Checkpoint — BIL Remediation Stage A (Phases 1–2) — 2026-12-12
 
-**Status:** IN PROGRESS — Stage A complete on `main`, ready for Stage B (Phases 3–5 in `../bil-formal-research/REMEDIATION-PLAN.md`).
+**Status:** IN PROGRESS — Stage A committed & pushed on branch `fix/remediation-stage-a` (branched from `62ba302`); ready for reconciliation with `origin/main` (`af2f157`) and Stage B (Phases 3–5 in `../bil-formal-research/REMEDIATION-PLAN.md`).
+
+> **Branch & Reconciliation Note:** `origin/main` advanced from `62ba302` to `af2f157` (`v0.9.0`, `Rat` exact rational type, `93fde0f` LRA in `src/proof_check.rs`, `d938ff4` `QF_LRA` in `src/bil_smt.rs`, and `af2f157` `--prover bilz|auto`). Stage A was authored and verified against `62ba302`, so it is pushed on `fix/remediation-stage-a` to keep `origin/main` untouched. When merging/rebasing `fix/remediation-stage-a` onto `af2f157`, preserve `origin/main`'s `Rat` / LRA / `bilz` features alongside Phase 1–2 soundness hardening (in particular, reconcile Phase 1's `Real`/`/` rejection in `proof_check.rs` with `93fde0f`'s LRA verifier!).
 
 ## Done (with evidence)
 
@@ -43,10 +45,10 @@ depends: [bil-formal-research]
 - `tests/security.rs::test_sec_4_bounded_recursion_depth_and_vm_fuel` requires `RUST_MIN_STACK=8388608` on macOS debug builds due to the default 2 MiB thread stack when hitting parser/AST nesting boundaries before returning cleanly at limit. Do NOT lower `MAX_PARSE_DEPTH`.
 - In BIL syntax, nullary pipe stages require parentheses (`[x, y] |> sum()`), otherwise bare `sum` parses as an identifier `Var("sum")`.
 
-## Next Steps (Stage B — Phases 3–5)
+## Next Steps (Reconcile + Stage B — Phases 3–5)
 
-1. Pull latest `main` in `bil` and `bil-formal-research` (and inspect `bilz` branch `gsd/phase-01.1-scaffold-corpus-z3-oracle-harness` at `1a8e468`).
-2. Re-run baseline tests (`RUST_MIN_STACK=8388608 cargo test --test security` + other suites) to confirm green state on the target machine.
+1. Pull latest `origin/main` (`af2f157`) and fetch `fix/remediation-stage-a` in `bil` (and pull `main` in `bil-formal-research`; inspect `bilz` branch `gsd/phase-01.1-scaffold-corpus-z3-oracle-harness` at `1a8e468`).
+2. Reconcile `fix/remediation-stage-a` onto `origin/main` (`af2f157`), preserving `v0.9.0`'s `Rat`, LRA (`proof_check.rs` `93fde0f`), `QF_LRA` (`bil_smt.rs` `d938ff4`), and `--prover bilz|auto` (`af2f157`) together with Phase 1–2 hardening, then re-run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `RUST_MIN_STACK=8388608 cargo test --all-targets`.
 3. Execute **Phase 3 (P1)** from `bil-formal-research/REMEDIATION-PLAN.md` across `bil` and `bilz` (`bil/src/smt.rs` COI preamble stripping `SOL-202` + `field_*` scalarization/Ackermannization decision #1 `a+b`, native DAG subsumption in `prove_subsumption` `SOL-203`, `bilz` `abs` + `Entity`/UF `SOL-102`/`103` + AST-aware `classify_corpus.py`).
 4. Execute **Phase 4 (P2)** in `bil` (`--int64` overflow-as-failure `Def(e)` mode `SOL-204` across `wp.rs`, `unfold.rs`, `smt.rs`, `cli.rs`, `tests/soundness.rs`).
 5. Execute **Phase 5**: end-to-end verification (`bil` tests, `bilz/scripts/ci.sh`, `bil-formal-research/scripts/measure_corpus_tu.py`).
