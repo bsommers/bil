@@ -12,6 +12,7 @@ pub mod ir;
 pub mod lexer;
 pub mod model_check;
 pub mod ontology;
+mod overflow;
 pub mod parser;
 pub mod proof_check;
 pub mod rat;

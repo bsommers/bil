@@ -95,11 +95,14 @@ pub enum ObligationKind {
     RefinementPrecondition(String),
     RefinementPostcondition(String),
     ProofLemma,
+    /// `--int64`: no `i64` operation of the function overflows or divides by zero.
+    Int64Overflow,
 }
 
 impl fmt::Display for ObligationKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ObligationKind::Int64Overflow => write!(f, "i64 Overflow Safety"),
             ObligationKind::IfFiGuardTotality => write!(f, "if..fi Guard Totality (BB = ∨ Gi)"),
             ObligationKind::IfFiBranchPostcondition(i) => {
                 write!(f, "if..fi Branch #{} Postcondition (G{} => wp(S{}, Q))", i + 1, i + 1, i + 1)
@@ -513,6 +516,7 @@ fn qualify_verified_recursive_fn(
             false,
             proved_lemmas,
             &all_ufs,
+            Some(&refutations),
         ) else {
             return false;
         };
@@ -590,7 +594,14 @@ fn build_vc_obligation(
     prover: Option<Prover>,
 ) -> ProofObligation {
     let (bounded_ok, ce, samples) =
-        check_vc_bounded(program, ontology, fn_params, state_params, vc);
+        check_vc_bounded(
+            program,
+            ontology,
+            fn_params,
+            state_params,
+            vc,
+            kind == ObligationKind::Int64Overflow,
+        );
 
     let mut all_params = Vec::new();
     let mut seen = BTreeSet::new();
@@ -742,6 +753,7 @@ fn build_vc_obligations_batch(
                 include_axioms,
                 proved_lemmas,
                 &union_ufs,
+                Some(&refutations),
             );
             (header, Some(refutations))
         }
@@ -781,7 +793,7 @@ fn build_vc_obligations_batch(
         .zip(verdicts)
         .map(|((kind, state_params, vc), verdict)| {
             let (bounded_ok, ce, samples) =
-                check_vc_bounded(program, ontology, fn_params, &state_params, &vc);
+                check_vc_bounded(program, ontology, fn_params, &state_params, &vc, false);
 
             let mut all_params = Vec::new();
             let mut p_seen = BTreeSet::new();
@@ -852,13 +864,13 @@ pub fn generate_obligations(
     program: &Program,
     ontology: &OntologyRegistry,
 ) -> Vec<ProofObligation> {
-    verify_program_inner(program, ontology, None)
+    verify_program_inner(program, ontology, None, false)
 }
 
 /// Generates and verifies all Dijkstra Weakest Precondition (`wp`), Refinement (`refines`),
 /// and Verus Ghost Proof (`proof`) obligations using both bounded domain search and unbounded SMT-LIB2.
 pub fn verify_program(program: &Program, ontology: &OntologyRegistry) -> Vec<ProofObligation> {
-    verify_program_inner(program, ontology, Some(Prover::Auto))
+    verify_program_inner(program, ontology, Some(Prover::Auto), false)
 }
 
 /// [`verify_program`] with an explicit SMT [`Prover`] selection.
@@ -867,13 +879,23 @@ pub fn verify_program_with_prover(
     ontology: &OntologyRegistry,
     prover: Prover,
 ) -> Vec<ProofObligation> {
-    verify_program_inner(program, ontology, Some(prover))
+    verify_program_inner(program, ontology, Some(prover), false)
+}
+
+/// [`verify_program_with_prover`] plus `--int64` overflow obligations for every function.
+pub fn verify_program_int64(
+    program: &Program,
+    ontology: &OntologyRegistry,
+    prover: Prover,
+) -> Vec<ProofObligation> {
+    verify_program_inner(program, ontology, Some(prover), true)
 }
 
 fn verify_program_inner(
     program: &Program,
     ontology: &OntologyRegistry,
     prover: Option<Prover>,
+    int64: bool,
 ) -> Vec<ProofObligation> {
     // Bounded sampling of recursive functions drives the interpreter up to MAX_CALL_DEPTH (64),
     // which can exceed a 2 MiB test thread stack in debug/coverage builds.
@@ -885,18 +907,19 @@ fn verify_program_inner(
         return std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(32 << 20)
-                .spawn_scoped(s, || verify_program_body(program, ontology, prover))
+                .spawn_scoped(s, || verify_program_body(program, ontology, prover, int64))
                 .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                .unwrap_or_else(|_| verify_program_body(program, ontology, prover))
+                .unwrap_or_else(|_| verify_program_body(program, ontology, prover, int64))
         });
     }
-    verify_program_body(program, ontology, prover)
+    verify_program_body(program, ontology, prover, int64)
 }
 
 fn verify_program_body(
     program: &Program,
     ontology: &OntologyRegistry,
     prover: Option<Prover>,
+    int64: bool,
 ) -> Vec<ProofObligation> {
     let mut obligations = Vec::new();
     let mut specs = BTreeMap::new();
@@ -1301,12 +1324,114 @@ fn verify_program_body(
                 ) {
                     verified_recursive_fns.insert(f.name.clone());
                 }
+
+                // 3. `--int64` overflow safety (`SOL-204`). Added after the recursion check so
+                // it does not change which functions get an SMT definition.
+                if int64 {
+                    let ctx = UnfoldContext {
+                        enclosing_fn: Some(f.name.as_str()),
+                        recursive_ufs: &verified_recursive_fns,
+                    };
+                    obligations.extend(overflow_obligations(
+                        program,
+                        ontology,
+                        &mut type_env,
+                        &specs,
+                        f,
+                        &proved_lemmas,
+                        &ctx,
+                        prover,
+                    ));
+                }
             }
             _ => {}
         }
     }
 
     obligations
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overflow_obligations(
+    program: &Program,
+    ontology: &OntologyRegistry,
+    type_env: &mut TypeEnv,
+    specs: &BTreeMap<String, SpecDecl>,
+    f: &FnDecl,
+    proved_lemmas: &[ProofDecl],
+    unfold_ctx: &UnfoldContext<'_>,
+    prover: Option<Prover>,
+) -> Vec<ProofObligation> {
+    let or_true = |e: &Option<Expr>| e.clone().unwrap_or(Expr::Bool(true));
+    let mut contracts = vec![(or_true(&f.requires), or_true(&f.ensures))];
+    if let Some(spec) = f.refines.as_ref().and_then(|n| specs.get(n)) {
+        let map: BTreeMap<String, Expr> = spec
+            .params
+            .iter()
+            .zip(&f.params)
+            .map(|(s, p)| (s.name.clone(), Expr::Var(p.name.clone())))
+            .collect();
+        contracts.push((
+            subst_expr(&or_true(&spec.requires), &map),
+            subst_expr(&or_true(&spec.ensures), &map),
+        ));
+    }
+
+    let mut body = &f.body;
+    while let Expr::LetIn { body: rest, .. } = body {
+        body = rest;
+    }
+    let state = match body {
+        Expr::DoOd {
+            inits,
+            invariant,
+            branches,
+            ..
+        } => infer_do_od_state_params(type_env, f, inits, invariant.as_deref(), branches),
+        _ => Vec::new(),
+    };
+
+    let Some(vcs) = crate::overflow::conditions(f, &contracts, &state) else {
+        let reason = "--int64 cannot analyse `sum`, `rat`, `Float`, pipelines, or arithmetic \
+                      in a quantifier or nested loop";
+        return vec![ProofObligation {
+            fn_name: f.name.clone(),
+            kind: ObligationKind::Int64Overflow,
+            formula_desc: "no i64 overflow".to_string(),
+            status: Status::Unknown {
+                reason: reason.to_string(),
+            },
+            verified: false,
+            counterexample: None,
+            smt_prover: None,
+            smt_verdict: None,
+            agreement: None,
+            smt2_script: None,
+        }];
+    };
+
+    vcs.into_iter()
+        .map(|(state_params, vc)| {
+            let vc = crate::overflow::assume_ranges(
+                f.params.iter().chain(&state_params),
+                ontology,
+                vc,
+            );
+            build_vc_obligation(
+                program,
+                ontology,
+                &f.name,
+                ObligationKind::Int64Overflow,
+                &f.params,
+                &state_params,
+                &vc,
+                false,
+                proved_lemmas,
+                unfold_ctx,
+                prover,
+            )
+        })
+        .collect()
 }
 
 /// Most parameter assignments the bounded cross-check evaluates for one obligation. Spaces up to
@@ -1536,6 +1661,7 @@ fn check_vc_bounded(
     fn_params: &[Param],
     state_params: &[Param],
     vc: &Expr,
+    premises_are_assumptions: bool,
 ) -> (bool, Option<String>, Samples) {
     let mut all_params = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1559,7 +1685,24 @@ fn check_vc_bounded(
         .collect();
 
     let mut interp = bounded_interpreter(program, ontology);
-    search_samples(&domains, |env| match interp.eval_expr(vc, env) {
+    search_samples(&domains, |env| {
+        // For `--int64` conditions an error while evaluating an assumption is not a finding:
+        // the runtime reaches such a state only if an earlier condition already failed.
+        let mut goal = vc;
+        if premises_are_assumptions {
+            while let Expr::Binary {
+                op: BinOp::Implies,
+                left,
+                right,
+            } = goal
+            {
+                if !matches!(interp.eval_expr(left, env), Ok(Value::Bool(true))) {
+                    return Sample::Pass;
+                }
+                goal = right;
+            }
+        }
+        match interp.eval_expr(goal, env) {
         Ok(Value::Bool(true)) => Sample::Pass,
         Ok(Value::Bool(false)) => Sample::Fail(format_env_assignment(env)),
         Ok(other) => Sample::Fail(format!(
@@ -1568,6 +1711,7 @@ fn check_vc_bounded(
             other
         )),
         Err(e) => Sample::from_error(env, &e),
+        }
     })
 }
 

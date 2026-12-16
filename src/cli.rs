@@ -21,8 +21,9 @@ pub fn print_usage() {
     eprintln!("USAGE:");
     eprintln!("  bil check <file.bil>                   Run OntoLogic DAG linter & Hindley-Milner typechecker");
     eprintln!("  bil solve <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--subsumes Child Parent] [--emit-smt2]");
-    eprintln!("  bil verify <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--format json] [--allow-bounded]  Generate & prove Dijkstra WP, Refinement & Proof obligations");
+    eprintln!("  bil verify <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--format json] [--allow-bounded] [--int64]  Generate & prove Dijkstra WP, Refinement & Proof obligations");
     eprintln!("                                         (exits 1 if any obligation is only bounded-checked, unless --allow-bounded)");
+    eprintln!("                                         (--int64 also requires that no i64 operation overflows or divides by zero)");
     eprintln!("  bil model-check <file.bil> [--max-states N] [--bmc K] [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--format json] Exhaustively or symbolically verify system models");
     eprintln!("  bil run <file.bil> [--seed N] [--trace] Execute program, axioms, GCL & functional pipelines");
     eprintln!("  bil vm <file.bil> [--seed N] [--dump-bytecode] Execute Ghost-Erased LIR on the Register/Stack Bytecode VM");
@@ -105,6 +106,7 @@ struct PipelineOpts {
     json_output: bool,
     /// Accept bounded-only (sampled, not proved) obligations as passing.
     allow_bounded: bool,
+    int64: bool,
 }
 
 fn parse_pipeline_opts(cmd: &str, args: &[String]) -> Result<PipelineOpts, i32> {
@@ -116,6 +118,7 @@ fn parse_pipeline_opts(cmd: &str, args: &[String]) -> Result<PipelineOpts, i32> 
         prover: Prover::Auto,
         json_output: false,
         allow_bounded: false,
+        int64: false,
     };
     let mut i = 3;
     while i < args.len() {
@@ -143,6 +146,7 @@ fn parse_pipeline_opts(cmd: &str, args: &[String]) -> Result<PipelineOpts, i32> 
             },
             "--json" => opts.json_output = true,
             "--allow-bounded" => opts.allow_bounded = true,
+            "--int64" if matches!(cmd, "verify" | "all") => opts.int64 = true,
             other => return Err(unknown_flag(cmd, other)),
         }
         i += 1;
@@ -437,6 +441,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 prover,
                 json_output,
                 allow_bounded,
+                int64,
             } = match parse_pipeline_opts(cmd, args) {
                 Ok(opts) => opts,
                 Err(code) => return code,
@@ -464,7 +469,11 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
 
             if cmd == "verify" || cmd == "all" {
-                let obligations = session.verify_with_prover(prover);
+                let obligations = if int64 {
+                    session.verify_int64(prover)
+                } else {
+                    session.verify_with_prover(prover)
+                };
                 let all_ok = obligations.iter().all(|ob| ob.verified);
                 if json_output && cmd == "verify" {
                     if let Ok(js) = serde_json::to_string_pretty(&obligations) {

@@ -327,7 +327,9 @@ pub fn run_smt_incremental_batch_with_prover(
         if bilz_ok {
             bilz_res
         } else {
-            return None;
+            // Keep the batch in z3: it proves some quantified queries incrementally that
+            // it reports `unknown` for one at a time. Without z3 this is `Skipped`.
+            run_smt_prover(Prover::Z3, &script)
         }
     } else {
         run_smt_prover(prover, &script)
@@ -898,6 +900,17 @@ pub fn check_ontology_consistency(
     ontology: &OntologyRegistry,
     prover: Prover,
 ) -> ProverResult {
+    // Without axioms the concept DAG alone is always satisfiable (`SOL-203`).
+    if prover == Prover::Auto && !has_axioms(program) {
+        return ProverResult {
+            prover: "dag".to_string(),
+            verdict: Verdict::Consistent,
+            stdout: "sat\n".to_string(),
+            stderr: String::new(),
+            elapsed_ms: 0,
+            detail: "concept hierarchy without axioms is consistent".to_string(),
+        };
+    }
     let smt = emit_ontology_consistency_smt2(program, ontology);
     run_smt_prover(prover, &smt)
 }
@@ -929,6 +942,22 @@ pub fn prove_subsumption(
     parent: &str,
     prover: Prover,
 ) -> SubsumptionResult {
+    // `SOL-203`: reachability on the concept DAG. An unreachable pair needs SMT when there are
+    // axioms, because contradictory axioms entail every subsumption.
+    let declared = |c: &str| ontology.concepts.contains_key(c);
+    if prover == Prover::Auto && declared(child) && declared(parent) {
+        if ontology.is_subconcept(child, parent) {
+            return SubsumptionResult::Subsumed {
+                prover: "dag".to_string(),
+            };
+        }
+        if !has_axioms(program) {
+            return SubsumptionResult::NotSubsumed {
+                prover: "dag".to_string(),
+                witness: String::new(),
+            };
+        }
+    }
     let smt = emit_subsumption_smt2(program, ontology, child, parent);
     let res = run_smt_prover(prover, &smt);
     match res.verdict {
@@ -950,7 +979,37 @@ pub fn emit_vc_smt2_header(
     include_axioms: bool,
     proved_lemmas: &[ProofDecl],
 ) -> Option<String> {
-    emit_vc_smt2_header_with_ufs(program, ontology, params, include_axioms, proved_lemmas, &[])
+    emit_vc_smt2_header_with_ufs(
+        program,
+        ontology,
+        params,
+        include_axioms,
+        proved_lemmas,
+        &[],
+        None,
+    )
+}
+
+fn has_axioms(program: &Program) -> bool {
+    program.items.iter().any(|i| matches!(i, Item::Axiom(_)))
+}
+
+/// Whether SMT-LIB2 text names the ontology sort, a predicate, a field accessor or a concept.
+/// A user variable called `is_x` or `field_x` also matches, which only keeps the preamble.
+fn mentions_ontology(smt: &str, ontology: &OntologyRegistry) -> bool {
+    let concepts: BTreeSet<String> = ontology
+        .concepts
+        .keys()
+        .map(|c| sanitize_smt_ident(c))
+        .collect();
+    smt.split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .any(|t| {
+            t == "Entity"
+                || t == "subClassOf"
+                || t.starts_with("is_")
+                || t.starts_with("field_")
+                || concepts.contains(t)
+        })
 }
 
 /// Like [`emit_vc_smt2_header`], also declaring uninterpreted SMT functions (`fn_<name>`) for
@@ -962,9 +1021,31 @@ pub fn emit_vc_smt2_header_with_ufs(
     include_axioms: bool,
     proved_lemmas: &[ProofDecl],
     uf_decls: &[crate::unfold::UfDecl],
+    goals: Option<&[String]>,
 ) -> Option<String> {
+    let is_concept =
+        |t: &TypeExpr| matches!(t, TypeExpr::Named(n) if ontology.concepts.contains_key(n));
+    // Without axioms the ontology theory is always satisfiable, so goals that never name it
+    // have the same verdict without it. `goals: None` means the goals are unknown.
+    let omit_ontology = goals.is_some_and(|goals| {
+        !(include_axioms && has_axioms(program))
+            && !goals.iter().any(|g| mentions_ontology(g, ontology))
+            && !params.iter().any(|p| is_concept(&p.ty))
+            && !uf_decls
+                .iter()
+                .any(|u| is_concept(&u.ret_ty) || u.params.iter().any(is_concept))
+            && !proved_lemmas.iter().any(|pr| {
+                pr.params.is_empty()
+                    && std::iter::once(&pr.ensures)
+                        .chain(pr.requires.as_ref())
+                        .filter_map(|e| vc_to_smt(program, ontology, e))
+                        .any(|s| mentions_ontology(&s, ontology))
+            })
+    });
     let mut lines = Vec::new();
-    if include_axioms {
+    if omit_ontology {
+        lines.push("(set-logic ALL)".to_string());
+    } else if include_axioms {
         lines.push(emit_ontology_smt2_base(program, ontology));
     } else {
         lines.push("(set-logic ALL)".to_string());
@@ -1098,6 +1179,7 @@ pub fn emit_vc_smt2_with_context(
         include_axioms,
         proved_lemmas,
         &uf_decls,
+        Some(std::slice::from_ref(&vc_smt)),
     )?;
     s.push_str(&format!(
         ";; Refutation of VC: {}\n(assert (not {}))\n(check-sat)\n",
@@ -1318,7 +1400,7 @@ pub fn expr_to_smt_with_ufs_and_rats(
     match expr {
         Expr::Int(v) => {
             if *v < 0 {
-                Some(format!("(- {})", -v))
+                Some(format!("(- {})", v.unsigned_abs()))
             } else {
                 Some(v.to_string())
             }

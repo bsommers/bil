@@ -314,7 +314,7 @@ fn solve_and_bmc_exit_nonzero_when_no_verdict_is_produced() {
     assert!(!solve_nl_text.contains("vampire"), "{}", solve_nl_text);
 
     // 2. `bil solve --subsumes` on an out-of-fragment ontology with no external solver returns Unknown -> exit 1
-    let sub_nl = bil_no_external_solvers(&["solve", nl_path, "--subsumes", "Cube", "Box"]);
+    let sub_nl = bil_no_external_solvers(&["solve", nl_path, "--subsumes", "Box", "Cube"]);
     let sub_nl_text = stdout(&sub_nl);
     assert_eq!(sub_nl.status.code(), Some(1), "{}", sub_nl_text);
     assert!(sub_nl_text.contains("Subsumption Unknown"), "{}", sub_nl_text);

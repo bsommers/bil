@@ -27,6 +27,18 @@ Not as a general solver. A narrow solver for the fragment bil emits is realistic
 | F. Proof-checking only | z3 searches; bil checks its proof certificates | 6-12 weeks | Removes trust in z3's answer | Still needs z3; z3 proof output is awkward to consume |
 | G. More external provers | Yices, Bitwuzla, Alt-Ergo | 1-3 days each | Cheap; cross-checking between provers | Same install problem as today |
 
+### Status of D and E
+
+D is now served by two in-repo backends: `bil-smt` and `bilz`, a separate zero-dependency solver used first under `--prover auto`. `bilz` measurements (2026-12-08, `z3` 5.3.3, taken before `bil` stopped emitting unused ontology preambles; source: `bilz` `docs/evidence/measurement.md`):
+
+| Set | Definitive | Disagreements with `z3` |
+|---|---|---|
+| Baseline corpus, 355 queries | 328 (92.4%) | 0 |
+| Expanded corpus, 83 queries | 70 (84.3%) | 0 |
+| Differential fuzz, 1,000,000 cases | 998,667 (99.87%) | 0 |
+
+The corpora are the authors' own programs and skew easy. Most remaining `unknown` results are quantified queries. E is still not planned: `z3` stays as the fallback.
+
 ## Why E would be worse than z3 at the end
 
 This is an argument from how solvers are built. It is not a benchmark of anything in this repo.

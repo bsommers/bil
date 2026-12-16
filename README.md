@@ -36,7 +36,7 @@
 ```bash
 cargo run -- check <file.bil>                    # OntoLogic DAG + contradiction linter + HM typechecker
 cargo run -- solve <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--subsumes C P] [--emit-smt2]   # SMT-LIB2 ontology consistency & subsumption prover
-cargo run -- verify <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--allow-bounded] # Dijkstra WP, Refinement & Verus proof verifier (Bounded + SMT); exits 1 on bounded-only obligations unless --allow-bounded
+cargo run -- verify <file.bil> [--prover z3|cvc5|vampire|bilz|bil-smt|auto] [--allow-bounded] [--int64] # Dijkstra WP, Refinement & Verus proof verifier (Bounded + SMT); exits 1 on bounded-only obligations unless --allow-bounded; --int64 also fails on i64 overflow (docs/SEMANTICS.md 1.3)
 cargo run -- model-check <file.bil> [--bmc K] [--prover z3|cvc5|vampire|bilz|bil-smt|auto] # Explicit-state + LTL temporal (`~>`, `eventually`) / symbolic BMC model checker
 cargo run -- run <file.bil> [--seed N] [--trace] # Tree-walk interpreter with nondeterministic trace
 cargo run -- vm <file.bil> [--dump-bytecode]     # Execute Ghost-Erased LIR on the Register/Stack Bytecode VM

@@ -110,8 +110,8 @@ fn check_domain_model_bil_smt_only(p: &str) {
         );
         if cmd == "solve" {
             assert!(
-                t.contains("via bilz") || t.contains("via bil-smt"),
-                "{p}: expected solve via bilz or bil-smt:\n{t}"
+                t.contains("via dag") || t.contains("via bilz") || t.contains("via bil-smt"),
+                "{p}: expected solve via dag, bilz or bil-smt:\n{t}"
             );
         }
         if cmd == "verify" {

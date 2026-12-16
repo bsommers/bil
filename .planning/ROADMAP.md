@@ -195,6 +195,8 @@ Analysis: `docs/SOLVER-CONSIDERATIONS.md` (option D). Effort is an estimate: 8 t
   - `--prover auto` tries an installed solver first, then `bil-smt`. Results are labelled `PROVED (by bil-smt)`.
   - Update README solver wording, CHANGELOG, `docs/SEMANTICS.md`.
 
+**Follow-on (2026-12):** `bilz` was integrated as the first backend under `--prover auto`. Measured: 328/355 baseline queries and 70/83 expanded queries definitive, and 998,667/1,000,000 fuzz cases, with 0 disagreements with `z3` (details in `docs/SOLVER-CONSIDERATIONS.md`).
+
 ### Phase 8.2: Proof checking (DONE 2026-11-07, released in `v0.8.1`)
 - 8.2.1 Option F: check z3 proof certificates inside bil (`src/proof_check.rs`, wired into `src/smt.rs`). Every `unsat` verdict from `z3` (both single queries and incremental `(push 1)`/`(pop 1)` batches) is re-queried with `(set-option :produce-proofs true)` and `(get-proof)` and verified by `check_z3_proof` before `Verdict::Inconsistent` (`PROVED`) is accepted; unverified or forged proofs downgrade to `Verdict::Unknown`.
 
